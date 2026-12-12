@@ -31,9 +31,13 @@ mkdir -p ~/.agents/skills
 ln -s "$(pwd)/skills/mujo" ~/.agents/skills/mujo
 ```
 
-Then try a first prompt with your agent:
+Then try a first prompt with your agent (local mode):
 
 > Use the mujo skill to fork two or more competing optimization hypotheses from this repo in parallel, benchmark each isolated workspace, discard the slower or failing attempts, and merge the winning branch back into main.
+
+Or in shared mode (across workers or hosts using S3 and PostgreSQL):
+
+> Use the mujo skill in shared mode with `$S3_URL` and `$PG_DSN` to fork competing hypotheses in parallel, discard failing workspaces, push the winning checkpoint with `s3-push`, and restore it on a fresh worker with `s3-pull` using `--pack-cache` and `--file-cache --readonly-base` to re-run verification.
 
 #### Local Workspace Lifecycle
 
