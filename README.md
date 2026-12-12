@@ -2,11 +2,11 @@
 
 *無常 (impermanence): ephemeral workspaces, immutable checkpoints.*
 
-## Overview
+### Overview
 
 `mujo` is a pure-Go (`CGO_ENABLED=0`) static CLI and library that decouples **ephemeral workspace execution** from **immutable portable checkpoints**. It runs parallel coding agents on native Linux copy-on-write filesystems (OverlayFS or Btrfs) and exports only retained generations into a content-addressed, packed, deduplicated, optionally encrypted CAS backed by local disk or S3 + PostgreSQL.
 
-## Context
+### Context
 
 Parallel coding agents fork a prepared workspace, run compilers and test suites, discard ~90% of attempts, and publish ~10% as portable checkpoints for another worker or host.
 
@@ -19,9 +19,9 @@ Coupling a FUSE filesystem and database into the execution hot path taxes every 
 
 *Editable source: [mujo-architecture.excalidraw](./docs/diagrams/mujo-architecture.excalidraw) ([SVG](./docs/diagrams/mujo-architecture.svg)).*
 
-## Usage
+### Usage
 
-### Local Workspace Lifecycle
+#### Local Workspace Lifecycle
 
 ```bash
 # Import a base tree and fork an isolated workspace (optional shared deps layer)
@@ -41,7 +41,7 @@ Coupling a FUSE filesystem and database into the execution hot path taxes every 
 ./bin/mujo verify  --a ./ws1/merged --b ./restored
 ```
 
-### Shared Distributed Sync (S3 + PostgreSQL)
+#### Shared Distributed Sync (S3 + PostgreSQL)
 
 ```bash
 export PG_DSN="postgres://user:pass@127.0.0.1:5432/mujo"
@@ -55,7 +55,7 @@ export S3_URL="http://127.0.0.1:9000"
   --file-cache ./fcache --readonly-base --pg-dsn "$PG_DSN"
 ```
 
-### Operations: Pin Leases, Compaction, Encryption & Telemetry
+#### Operations: Pin Leases, Compaction, Encryption & Telemetry
 
 ```bash
 # Lease-based reader pins (expired leases are auto-purged by compact)
@@ -73,7 +73,7 @@ export OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:4318"
 
 When `OTEL_EXPORTER_OTLP_ENDPOINT` is unset, `mujo` uses the OpenTelemetry no-op meter provider with zero runtime overhead.
 
-## Dependencies
+### Dependencies
 
 - **Runtime**:
   - Linux with `fuse-overlayfs` + `fusermount3` (unprivileged), kernel `overlayfs` (`podman unshare` or `CAP_SYS_ADMIN`), or a Btrfs mount (`btrfs-progs`).
@@ -84,9 +84,9 @@ When `OTEL_EXPORTER_OTLP_ENDPOINT` is unset, `mujo` uses the OpenTelemetry no-op
   - `sqlc` v1.31.1 (invoked automatically via `mise run sqlc` / `go run` when editing SQL queries).
   - Optional: `gcc` or `zig` is ONLY needed if running `mise run test-race` (`go test -race`), because Go's race detector requires CGO.
 
-## Developers and Maintainers
+### Developers and Maintainers
 
-### Package Layout
+#### Package Layout
 
 ![mujo Package and Component Architecture](./docs/diagrams/mujo-components.png)
 
@@ -105,7 +105,7 @@ mujo/
 └── mise.toml            # Task runner (no Makefile, no CI lock-in)
 ```
 
-### Tasks (`mise`)
+#### Tasks (`mise`)
 
 ```bash
 mise trust
@@ -118,18 +118,18 @@ mise run sqlc       # regenerate internal/pgstore/{db,models,queries.sql}.go
 mise run clean      # rm -rf bin/
 ```
 
-### Updating PostgreSQL Queries
+#### Updating PostgreSQL Queries
 
 Edit `internal/pgstore/schema.sql` or `internal/pgstore/queries.sql` and run `mise run sqlc`. Never hand-edit the generated `db.go`, `models.go`, or `queries.sql.go` files.
 
-### Core Invariants
+#### Core Invariants
 
 1. **Pure Go static builds**: keep `CGO_ENABLED=0` for `mise run build` and `mise run test`.
 2. **Strict POSIX fidelity**: preserve bytes, modes, symlinks, hardlink groups, whiteouts, opaque dirs, sparse files (`SEEK_DATA`/`SEEK_HOLE`), and `user.*` xattrs by default (`--no-xattrs` is opt-in).
 3. **Binary framing compatibility**: preserve `MJCM\x01` (manifests), `MJCI\x01` (indexes), and `MJCE\x01` (AES-256-GCM packs), plus transparent fallback for legacy JSON manifests.
 4. **Concurrency & crash safety**: keep `mise run test-race` at zero data races, all head/index writes atomic (`fsync` + `rename` under `flock` or PG CAS), and active TTL pins immune to compaction.
 
-### Documentation Index
+#### Documentation Index
 
 | Area | Document | Summary |
 |---|---|---|
