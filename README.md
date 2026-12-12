@@ -2,7 +2,7 @@
 
 *無常 (impermanence): ephemeral workspaces, immutable checkpoints.*
 
-> Run parallel coding agents in instant throwaway workspaces and pay storage cost only for the changes you keep.
+> Turn multi-second workspace setup into 21 ms throwaway forks and 5× faster agent loops, without paying database overhead on failed runs.
 
 ### Overview
 
