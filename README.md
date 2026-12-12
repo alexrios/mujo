@@ -1,97 +1,119 @@
 # mujo
 
-*無常 (impermanence): ephemeral workspaces, immutable checkpoints.*
+*無常 (impermanence) — ephemeral workspaces, immutable checkpoints.*
 
-A 100% pure-Go (`CGO_ENABLED=0`) static CLI and library for parallel coding-agent workspaces: **OverlayFS / Btrfs** local execution paired with a **content-addressed, packed, deduplicated, optionally encrypted CAS** and **S3 + PostgreSQL (`pgx/v5` + `sqlc`)** shared history.
+## 1. Overview
 
-## Highlights
+`mujo` is a pure-Go (`CGO_ENABLED=0`) static CLI and library that decouples **ephemeral workspace execution** from **immutable portable checkpoints**. It runs parallel coding agents on native Linux copy-on-write filesystems (OverlayFS or Btrfs) and exports only retained generations into a content-addressed, packed, deduplicated, optionally encrypted CAS backed by local disk or S3 + PostgreSQL.
 
-- **Zero CGO static binary** (`CGO_ENABLED=0`, `not a dynamic executable`).
-- **Strict POSIX Fidelity**: preserves bytes, directories, POSIX modes, symlinks, hardlink groups, whiteouts (`0/0` char devs & `.wh.*`), opaque directories, **sparse files** (`SEEK_DATA`/`SEEK_HOLE`), and **`user.*` extended attributes** (with opt-in `--no-xattrs` for pure source repos).
-- **High-Throughput Storage Core**:
-  - Pure-Go Gear-hash **FastCDC** (`--chunker fastcdc|fixed`, 16–256 KiB, 64 KiB target; >99% chunk reuse on front-insertions) + SIMD **BLAKE3**.
-  - **Bounded XOR deltas** (max chain depth = 4) + pooled single-concurrency **Zstd** + **4 MiB packfiles**.
-  - Compact binary manifests (`MJCM\x01` + Zstd) & indexes (`MJCI\x01` + Zstd) with transparent legacy JSON read support.
-  - Directory-sharded parallel `Restore` (`unix.Openat`, `umask`-aware `Fchmod` skip) + optional O(1) local **`--file-cache` / `--readonly-base`** (`unix.Linkat` / `FICLONE`).
-- **Production Hardening**:
-  - **3-way deterministic tree auto-merge** (`mujo merge --policy fail|ours|theirs`) with multi-parent commit DAG & LCA discovery.
-  - **Lease-based `reader_pins` with TTL** (`pin --ttl`, `renew-pin`) + online mark-and-sweep `compact` that auto-purges expired leases while protecting active readers.
-  - **Hardware-accelerated `AES-256-GCM` pack encryption** (`MJCE\x01`, `--encrypt-key-hex` / `MUJO_ENCRYPT_KEY`) at <=3.7% overhead.
-  - **PostgreSQL `pgx/v5` + `sqlc`** metadata adapter (`internal/pgstore/`) with atomic CAS branch-head updates (`UpdateBranchHeadCAS`) + streaming multi-worker **S3 SigV4 `ObjectCAS`** (`--pack-cache`, `--upload-workers`).
-  - **Lock-free Prometheus metrics** (`internal/metrics/`, `--metrics-out <file>`).
+## 2. Context
 
-## Package Layout
+Parallel coding agents fork a prepared workspace, run compilers and test suites, discard ~90% of attempts, and publish ~10% as portable checkpoints for another worker or host.
+
+Coupling a FUSE filesystem and database into the execution hot path taxes every `stat`, `open`, and build step—including the ~90% of runs that are immediately discarded. `mujo` separates the two concerns:
+
+- **Execution**: runs directly on `fuse-overlayfs`, kernel `overlayfs`, or Btrfs snapshots with optional shared read-only dependency layers (`--deps`). Discarding a failed attempt is `umount + rm -rf` with zero CAS or database I/O.
+- **Persistence**: freezes the private `upperdir` into an immutable generation (via `FICLONE` reflink or parallel copy), chunks changes with Gear-hash FastCDC + BLAKE3, applies bounded XOR deltas (max depth 4) + Zstd + optional AES-256-GCM, and writes 4 MiB packfiles with atomic branch-head CAS updates.
+
+## 3. Usage Guide
+
+### Local Workspace Lifecycle
+
+```bash
+# Import a base tree and fork an isolated workspace (optional shared deps layer)
+./bin/mujo init --store ./store --src ./repo --branch main
+./bin/mujo fork --store ./store --branch agent1 --ws ./ws1 --from main --deps ./shared-deps
+
+# Execute commands inside the isolated workspace
+./bin/mujo exec --ws ./ws1 -- sh -c "go test ./..."
+
+# Discard a failed attempt (zero CAS I/O) OR commit a winning generation
+./bin/mujo discard --ws ./ws1
+./bin/mujo commit  --store ./store --branch agent1 --ws ./ws1 --queued --deltas
+
+# 3-way auto-merge disjoint branches (fail | ours | theirs) and restore
+./bin/mujo merge   --store ./store --branch main --from agent1 --policy fail
+./bin/mujo restore --store ./store --ref main --out ./restored --file-cache ./fcache --readonly-base
+./bin/mujo verify  --a ./ws1/merged --b ./restored
+```
+
+### Shared Distributed Sync (S3 + PostgreSQL)
+
+```bash
+export PG_DSN="postgres://user:pass@127.0.0.1:5432/mujo"
+export S3_URL="http://127.0.0.1:9000"
+
+./bin/mujo s3-push --store ./store --branch main --endpoint "$S3_URL" \
+  --bucket mujo-packs --pack-cache ./pcache --upload-workers 4 --pg-dsn "$PG_DSN"
+
+./bin/mujo s3-pull --store ./store --branch main --endpoint "$S3_URL" \
+  --bucket mujo-packs --pack-cache ./pcache --out ./restored \
+  --file-cache ./fcache --readonly-base --pg-dsn "$PG_DSN"
+```
+
+### Operations: Pin Leases, Compaction, Encryption & Metrics
+
+```bash
+# Lease-based reader pins (expired leases are auto-purged by compact)
+./bin/mujo pin       --store ./store --ref main --id reader1 --ttl 10m --pg-dsn "$PG_DSN"
+./bin/mujo renew-pin --store ./store --id reader1 --ttl 10m --pg-dsn "$PG_DSN"
+./bin/mujo compact   --store ./store --dead-threshold 0.5 --pg-dsn "$PG_DSN"
+./bin/mujo unpin     --store ./store --id reader1 --pg-dsn "$PG_DSN"
+
+# Optional AES-256-GCM pack encryption + Prometheus text metrics
+export MUJO_ENCRYPT_KEY="<64-hex-chars>"
+./bin/mujo export  --store ./store --branch main --base ./repo --metrics-out ./metrics.prom
+./bin/mujo restore --store ./store --ref main --out ./restored --metrics-out ./metrics.prom
+```
+
+## 4. Dependencies
+
+- **Runtime**:
+  - Single static Linux binary (`bin/mujo`, `CGO_ENABLED=0`, zero shared-library dependencies).
+  - Linux with `fuse-overlayfs` + `fusermount3` (unprivileged), kernel `overlayfs` (`podman unshare` or `CAP_SYS_ADMIN`), or a Btrfs mount (`btrfs-progs`).
+  - Optional (shared mode): PostgreSQL 16+ and any S3-compatible object store (AWS S3, R2, MinIO).
+- **Build & Development**:
+  - Go 1.27+ and `mise`.
+  - `sqlc` v1.31.1 (invoked automatically via `mise run sqlc` / `go run`).
+  - `gcc` or `zig cc` (only needed for `go test -race`).
+
+## 5. Developer & Maintainer Guide
+
+### Package Layout
 
 ```text
 mujo/
-├── cmd/mujo/      # Unified CLI entrypoint & integration tests
+├── cmd/mujo/            # CLI entrypoint & end-to-end lifecycle tests
 ├── internal/
 │   ├── cas/             # LocalCAS, FastCDC, MJCM/MJCI binary codecs, XOR deltas, AES-256-GCM, 3-way merge
-│   ├── objectcas/       # Pure-Go S3 SigV4 client, NVMe pack cache, streaming push, LocalHTTPServer
+│   ├── objectcas/       # S3 SigV4 client, NVMe pack cache, concurrent push, LocalHTTPServer
 │   ├── pgstore/         # PostgreSQL pgx/v5 + sqlc schema, queries, generated code, PGMetaStore
-│   ├── overlay/         # Freeze (FICLONE + parallel fallback), FuseOverlay, PersistentKernelOverlay, BtrfsSubvol
+│   ├── overlay/         # Freeze (FICLONE + fallback), FuseOverlay, PersistentKernelOverlay, BtrfsSubvol
 │   ├── manifest/        # Deterministic SHA-256 tree manifest hashing & verification
-│   └── metrics/         # Lock-free atomic counters & Prometheus text exposition
-├── mise.toml            # Task runner (build, test, test-race, bench, vet, sqlc, clean)
-└── .gitignore
+│   └── metrics/         # Lock-free atomic counters & Prometheus exposition (mujo_* prefix)
+└── mise.toml            # Task runner (no Makefile, no CI lock-in)
 ```
 
-## Quick Start (`mise`)
+### Tasks (`mise`)
 
 ```bash
 mise trust
+mise run build      # CGO_ENABLED=0 static binary -> bin/mujo
 mise run vet        # go vet ./...
 mise run test       # CGO_ENABLED=0 go test -v -count=1 ./...
-mise run test-race  # go test -race -count=1 ./...
-mise run build      # builds static bin/mujo
-mise run sqlc       # regenerates internal/pgstore/*.go via sqlc
-mise run clean      # removes bin/
+mise run test-race  # go test -race -count=1 ./... (uses gcc or zig cc)
+mise run bench      # CGO_ENABLED=0 go test -run=^$ -bench=. -benchmem ./internal/cas
+mise run sqlc       # regenerate internal/pgstore/{db,models,queries.sql}.go
+mise run clean      # rm -rf bin/
 ```
 
-## CLI Reference
+### Updating PostgreSQL Queries
 
-### Core CAS & Snapshots
-```bash
-# Immutable frozen generation snapshot of an OverlayFS upperdir (FICLONE -> parallel copy)
-./bin/mujo freeze --upper ./ws/upper --out ./ws/frozen
+Edit `internal/pgstore/schema.sql` or `internal/pgstore/queries.sql` and run `mise run sqlc`. Never hand-edit the generated `db.go`, `models.go`, or `queries.sql.go` files.
 
-# Export base or incremental frozen upperdir (FastCDC + Zstd + optional deltas/encryption/file-cache)
-./bin/mujo export --store ./store --branch main --base ./src \
-  [--upper ./ws/frozen] [--parent <commit>] [--chunker fastcdc|fixed] \
-  [--deltas --max-delta-chain 4] [--file-cache ./fcache] [--file-cache-keep-mode] \
-  [--no-xattrs] [--encrypt-key-hex <64-hex>] [--metrics-out ./metrics.prom]
+### Core Invariants
 
-# Restore commit or branch (directory-sharded parallel restore, optional O(1) --file-cache --readonly-base)
-./bin/mujo restore --store ./store --ref main --out ./restored \
-  [--file-cache ./fcache --readonly-base] [--no-xattrs] \
-  [--encrypt-key-hex <64-hex>] [--metrics-out ./metrics.prom]
-
-# 3-way deterministic tree auto-merge
-./bin/mujo merge --store ./store --branch main --from agent1 --policy fail|ours|theirs
-
-# Lease-based reader pins & online mark-and-sweep compaction
-./bin/mujo pin       --store ./store --ref main --id reader1 --ttl 10m [--pg-dsn "$PG_DSN"]
-./bin/mujo renew-pin --store ./store --id reader1 --ttl 10m [--pg-dsn "$PG_DSN"]
-./bin/mujo unpin     --store ./store --id reader1 [--pg-dsn "$PG_DSN"]
-./bin/mujo compact   --store ./store --dead-threshold 0.5 [--encrypt-key-hex <64-hex>] [--pg-dsn "$PG_DSN"]
-```
-
-### Shared Distributed `ObjectCAS` (S3 + NVMe Pack Cache + PostgreSQL)
-```bash
-./bin/mujo s3-push --store ./store --branch main --endpoint http://127.0.0.1:9000 \
-  --bucket layerfs-packs --pack-cache ./pcache --upload-workers 4 [--pg-dsn "$PG_DSN"]
-
-./bin/mujo s3-pull --store ./store --branch main --endpoint http://127.0.0.1:9000 \
-  --bucket layerfs-packs --pack-cache ./pcache --out ./restored [--file-cache ./fcache --readonly-base]
-```
-
-### Workspace Lifecycle
-```bash
-./bin/mujo init     --store ./store --src ./src --branch main
-./bin/mujo fork     --store ./store --branch agent1 --ws ./ws1 --from main [--deps ./shared-deps]
-./bin/mujo exec     --ws ./ws1 -- sh -c "go test ./..."
-./bin/mujo commit   --store ./store --branch agent1 --ws ./ws1 --queued [--deltas]
-./bin/mujo branches --store ./store
-./bin/mujo verify   --a ./ws1/merged --b ./restored
-./bin/mujo discard  --ws ./ws1
-```
+1. **Pure Go static builds**: keep `CGO_ENABLED=0` for `mise run build` and `mise run test`.
+2. **Strict POSIX fidelity**: preserve bytes, modes, symlinks, hardlink groups, whiteouts, opaque dirs, sparse files (`SEEK_DATA`/`SEEK_HOLE`), and `user.*` xattrs by default (`--no-xattrs` is opt-in).
+3. **Binary framing compatibility**: preserve `MJCM\x01` (manifests), `MJCI\x01` (indexes), and `MJCE\x01` (AES-256-GCM packs), plus transparent fallback for legacy JSON manifests.
+4. **Concurrency & crash safety**: keep `mise run test-race` at zero data races, all head/index writes atomic (`fsync` + `rename` under `flock` or PG CAS), and active TTL pins immune to compaction.
