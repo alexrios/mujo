@@ -1,21 +1,21 @@
 # internal/metrics
 
 ## Overview
-`internal/metrics` provides lock-free atomic counters and nanosecond duration accumulators for CAS and S3 operations, exporting them in Prometheus text exposition format.
+`internal/metrics` provides OpenTelemetry metric instrumentation (`otel.Meter("mujo")`) for CAS, S3, and PostgreSQL operations, exporting via OTLP/HTTP (`otlpmetrichttp`) to an OpenTelemetry Collector (`otelcol`) when configured.
 
 ## Interface
-- `[metrics.go:Collector]`: struct containing `atomic.Uint64` fields (`ExportsTotal`, `RestoresTotal`, `CompactsTotal`, `ExportBytesRead`, `ExportBytesWritten`, `RestoreBytesTotal`, `ExportDurationNS`, `RestoreDurationNS`, `CompactDurationNS`, `EncryptedPacks`, `ExpiredPinsPurged`, `S3HeadsTotal`, `S3GetsTotal`, `S3PutsTotal`, `CacheHitsTotal`, `CacheMissesTotal`).
-- `[metrics.go:Default]`: process-wide `*Collector` instance.
-- `[metrics.go:Collector.RenderPrometheus]`: renders all 16 counters with `# HELP`, `# TYPE`, and `mujo_` metric names (converting nanosecond durations to seconds with 6 decimal places).
-- `[metrics.go:Collector.WriteFile]`: writes the rendered Prometheus text to a file path with mode `0644`.
+- `[metrics.go:Init]`: configures the global OpenTelemetry `MeterProvider` and returns a `shutdown(ctx) error` callback. When `OTEL_EXPORTER_OTLP_ENDPOINT` (and `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) are unset, installs the no-op provider with zero runtime overhead. When set, configures `otlpmetrichttp` with a periodic reader.
+- `[metrics.go:SetMeterProvider]`: installs a custom `metric.MeterProvider` (e.g. `sdkmetric.NewManualReader()` in tests) and rebinds all instruments.
+- `[metrics.go:Instruments]`, `[metrics.go:Current]`: holds the active OTel counters and histograms (`mujo.exports`, `mujo.restores`, `mujo.compacts`, `mujo.s3.heads`, `mujo.s3.gets`, `mujo.s3.puts`, `mujo.cache.hits`, `mujo.cache.misses`, `mujo.cas.conflicts`, `mujo.pins.expired`, `mujo.packs.encrypted`, `mujo.export.bytes_read`, `mujo.export.bytes_written`, `mujo.restore.bytes`, `mujo.export.duration`, `mujo.restore.duration`, `mujo.compact.duration`).
+- Helper recorders: `[metrics.go:RecordExport]`, `[metrics.go:RecordRestore]`, `[metrics.go:RecordCompact]`, `[metrics.go:RecordS3]`, `[metrics.go:RecordEncryptedPack]`, `[metrics.go:RecordCASConflict]`.
 
 ## Invariants
-- All metric updates use `sync/atomic` operations with no mutexes.
-- Every emitted metric name starts with the `mujo_` prefix and is declared as `# TYPE <name> counter`.
+- Pure Go (`CGO_ENABLED=0`) compatible; no C libraries required.
+- Instrument pointers are stored in an `atomic.Pointer[Instruments]`, making concurrent recording and provider swapping race-free.
+- When no OTLP endpoint environment variable is set, all recording calls execute against OpenTelemetry's no-op instruments with zero network I/O.
 
 ## Side Effects
-- `[metrics.go:Collector.WriteFile]` creates or overwrites the target file on disk.
-- `[metrics.go:Default]` holds process-global mutable atomic state shared across packages.
+- `[metrics.go:Init]` sets the process-global `otel.SetMeterProvider` and, when `OTEL_EXPORTER_OTLP_ENDPOINT` is set, starts a background periodic OTLP/HTTP export goroutine until `shutdown(ctx)` is called.
 
 ## Verification
-- Run: `CGO_ENABLED=0 go test -v -count=1 ./internal/cas` (or `mise run test`)
+- Run: `CGO_ENABLED=0 go test -v -count=1 ./internal/metrics` (or `mise run test`)

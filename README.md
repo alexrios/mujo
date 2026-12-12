@@ -1,16 +1,16 @@
 # mujo
 
-*無常 (impermanence) — ephemeral workspaces, immutable checkpoints.*
+*無常 (impermanence): ephemeral workspaces, immutable checkpoints.*
 
-## 1. Overview
+## Overview
 
 `mujo` is a pure-Go (`CGO_ENABLED=0`) static CLI and library that decouples **ephemeral workspace execution** from **immutable portable checkpoints**. It runs parallel coding agents on native Linux copy-on-write filesystems (OverlayFS or Btrfs) and exports only retained generations into a content-addressed, packed, deduplicated, optionally encrypted CAS backed by local disk or S3 + PostgreSQL.
 
-## 2. Context
+## Context
 
 Parallel coding agents fork a prepared workspace, run compilers and test suites, discard ~90% of attempts, and publish ~10% as portable checkpoints for another worker or host.
 
-Coupling a FUSE filesystem and database into the execution hot path taxes every `stat`, `open`, and build step—including the ~90% of runs that are immediately discarded. `mujo` separates the two concerns:
+Coupling a FUSE filesystem and database into the execution hot path taxes every `stat`, `open`, and build step, including the ~90% of runs that are immediately discarded. `mujo` separates the two concerns:
 
 - **Execution**: runs directly on `fuse-overlayfs`, kernel `overlayfs`, or Btrfs snapshots with optional shared read-only dependency layers (`--deps`). Discarding a failed attempt is `umount + rm -rf` with zero CAS or database I/O.
 - **Persistence**: freezes the private `upperdir` into an immutable generation (via `FICLONE` reflink or parallel copy), chunks changes with Gear-hash FastCDC + BLAKE3, applies bounded XOR deltas (max depth 4) + Zstd + optional AES-256-GCM, and writes 4 MiB packfiles with atomic branch-head CAS updates.
@@ -19,7 +19,7 @@ Coupling a FUSE filesystem and database into the execution hot path taxes every 
 
 *Editable source: [mujo-architecture.excalidraw](./docs/diagrams/mujo-architecture.excalidraw) ([SVG](./docs/diagrams/mujo-architecture.svg)).*
 
-## 3. Usage Guide
+## Usage
 
 ### Local Workspace Lifecycle
 
@@ -55,7 +55,7 @@ export S3_URL="http://127.0.0.1:9000"
   --file-cache ./fcache --readonly-base --pg-dsn "$PG_DSN"
 ```
 
-### Operations: Pin Leases, Compaction, Encryption & Metrics
+### Operations: Pin Leases, Compaction, Encryption & Telemetry
 
 ```bash
 # Lease-based reader pins (expired leases are auto-purged by compact)
@@ -64,24 +64,27 @@ export S3_URL="http://127.0.0.1:9000"
 ./bin/mujo compact   --store ./store --dead-threshold 0.5 --pg-dsn "$PG_DSN"
 ./bin/mujo unpin     --store ./store --id reader1 --pg-dsn "$PG_DSN"
 
-# Optional AES-256-GCM pack encryption + Prometheus text metrics
+# Optional AES-256-GCM pack encryption + OpenTelemetry OTLP/HTTP metrics (to otelcol)
 export MUJO_ENCRYPT_KEY="<64-hex-chars>"
-./bin/mujo export  --store ./store --branch main --base ./repo --metrics-out ./metrics.prom
-./bin/mujo restore --store ./store --ref main --out ./restored --metrics-out ./metrics.prom
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:4318"
+./bin/mujo export  --store ./store --branch main --base ./repo
+./bin/mujo restore --store ./store --ref main --out ./restored
 ```
 
-## 4. Dependencies
+When `OTEL_EXPORTER_OTLP_ENDPOINT` is unset, `mujo` uses the OpenTelemetry no-op meter provider with zero runtime overhead.
+
+## Dependencies
 
 - **Runtime**:
-  - Single static Linux binary (`bin/mujo`, `CGO_ENABLED=0`, zero shared-library dependencies).
   - Linux with `fuse-overlayfs` + `fusermount3` (unprivileged), kernel `overlayfs` (`podman unshare` or `CAP_SYS_ADMIN`), or a Btrfs mount (`btrfs-progs`).
   - Optional (shared mode): PostgreSQL 16+ and any S3-compatible object store (AWS S3, R2, MinIO).
+  - Optional (observability): an OpenTelemetry Collector (`otelcol`) reachable via `OTEL_EXPORTER_OTLP_ENDPOINT`.
 - **Build & Development**:
-  - Go 1.27+ and `mise`.
-  - `sqlc` v1.31.1 (invoked automatically via `mise run sqlc` / `go run`).
-  - `gcc` or `zig cc` (only needed for `go test -race`).
+  - Go 1.27+ and `mise`. Both `mise run build` and `mise run test` are 100% pure Go (`CGO_ENABLED=0`) and require no C compiler.
+  - `sqlc` v1.31.1 (invoked automatically via `mise run sqlc` / `go run` when editing SQL queries).
+  - Optional: `gcc` or `zig` is ONLY needed if running `mise run test-race` (`go test -race`), because Go's race detector requires CGO.
 
-## 5. Developer & Maintainer Guide
+## Developers and Maintainers
 
 ### Package Layout
 
@@ -98,7 +101,7 @@ mujo/
 │   ├── pgstore/         # PostgreSQL pgx/v5 + sqlc schema, queries, generated code, PGMetaStore
 │   ├── overlay/         # Freeze (FICLONE + fallback), FuseOverlay, PersistentKernelOverlay, BtrfsSubvol
 │   ├── manifest/        # Deterministic SHA-256 tree manifest hashing & verification
-│   └── metrics/         # Lock-free atomic counters & Prometheus exposition (mujo_* prefix)
+│   └── metrics/         # OpenTelemetry SDK instruments (mujo.*) & OTLP/HTTP export to otelcol
 └── mise.toml            # Task runner (no Makefile, no CI lock-in)
 ```
 
@@ -109,7 +112,7 @@ mise trust
 mise run build      # CGO_ENABLED=0 static binary -> bin/mujo
 mise run vet        # go vet ./...
 mise run test       # CGO_ENABLED=0 go test -v -count=1 ./...
-mise run test-race  # go test -race -count=1 ./... (uses gcc or zig cc)
+mise run test-race  # go test -race -count=1 ./... (optional; requires gcc or zig cc)
 mise run bench      # CGO_ENABLED=0 go test -run=^$ -bench=. -benchmem ./internal/cas
 mise run sqlc       # regenerate internal/pgstore/{db,models,queries.sql}.go
 mise run clean      # rm -rf bin/
@@ -126,11 +129,11 @@ Edit `internal/pgstore/schema.sql` or `internal/pgstore/queries.sql` and run `mi
 3. **Binary framing compatibility**: preserve `MJCM\x01` (manifests), `MJCI\x01` (indexes), and `MJCE\x01` (AES-256-GCM packs), plus transparent fallback for legacy JSON manifests.
 4. **Concurrency & crash safety**: keep `mise run test-race` at zero data races, all head/index writes atomic (`fsync` + `rename` under `flock` or PG CAS), and active TTL pins immune to compaction.
 
-### Documentation & EGM Blueprint Index
+### Documentation Index
 
-| Area | Contract / Document | Summary |
+| Area | Document | Summary |
 |---|---|---|
 | CLI Entrypoints | [./cmd/README.md](./cmd/README.md) | Executable entrypoints (`cmd/mujo`) |
 | Core Packages | [./internal/README.md](./internal/README.md) | Package contracts for `cas`, `objectcas`, `pgstore`, `overlay`, `manifest`, `metrics` |
 | Design Index | [./docs/designs/SITEMAP.md](./docs/designs/SITEMAP.md) | Registry of architecture and design documents |
-| Architecture | [./docs/designs/mujo-architecture.md](./docs/designs/mujo-architecture.md) | System design, Mermaid diagram, alternatives considered, and invariants |
+| Architecture | [./docs/designs/mujo-architecture.md](./docs/designs/mujo-architecture.md) | System design, diagrams, alternatives considered, and invariants |

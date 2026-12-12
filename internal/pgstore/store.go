@@ -10,6 +10,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"mujo/internal/metrics"
 )
 
 //go:embed schema.sql
@@ -65,6 +67,7 @@ func (s *PGMetaStore) UpdateBranchHeadCAS(ctx context.Context, branch, newHead, 
 		HeadCommit_2: expectedOldHead,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
+		metrics.RecordCASConflict(ctx)
 		return fmt.Errorf("%w: branch %q head != %q", ErrConflict, branch, expectedOldHead)
 	}
 	return err

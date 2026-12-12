@@ -27,22 +27,22 @@ Core CAS subcommands:
   export    --store <dir> --branch <name> [--base <dir>] [--upper <frozen_dir>] [--parent <hash>]
             [--chunk-kb 64] [--chunker fastcdc|fixed] [--compress zstd|none] [--deltas]
             [--max-delta-chain 4] [--file-cache <dir>] [--file-cache-keep-mode] [--no-xattrs]
-            [--encrypt-key-hex <64-hex>] [--metrics-out <file>]
+            [--encrypt-key-hex <64-hex>]
   restore   --store <dir> --ref <branch_or_commit> --out <dir> [--prefetch-list <file>]
             [--file-cache <dir>] [--file-cache-keep-mode] [--readonly-base] [--no-xattrs]
-            [--encrypt-key-hex <64-hex>] [--metrics-out <file>]
+            [--encrypt-key-hex <64-hex>]
   merge     --store <dir> --branch <target> --from <other> [--policy fail|ours|theirs]
-  compact   --store <dir> [--dead-threshold 0.5] [--encrypt-key-hex <64-hex>] [--pg-dsn <dsn>] [--metrics-out <file>]
+  compact   --store <dir> [--dead-threshold 0.5] [--encrypt-key-hex <64-hex>] [--pg-dsn <dsn>]
   pin       --store <dir> --ref <branch_or_commit> --id <pin_id> [--ttl 10m] [--pg-dsn <dsn>]
   renew-pin --store <dir> --id <pin_id> [--ttl 10m] [--pg-dsn <dsn>]
   unpin     --store <dir> --id <pin_id> [--pg-dsn <dsn>]
 
 ObjectCAS (S3 + NVMe pack cache + optional PostgreSQL pgx/v5 metadata):
   s3-push   --store <dir> --branch <name> --endpoint <url> [--bucket layerfs-packs]
-            [--pack-cache <dir>] [--upload-workers 4] [--pg-dsn <dsn>] [--encrypt-key-hex <64-hex>] [--metrics-out <file>]
+            [--pack-cache <dir>] [--upload-workers 4] [--pg-dsn <dsn>] [--encrypt-key-hex <64-hex>]
   s3-pull   --store <dir> --branch <name> --endpoint <url> --out <dir> [--bucket layerfs-packs]
             [--pack-cache <dir>] [--file-cache <dir>] [--file-cache-keep-mode] [--readonly-base]
-            [--no-xattrs] [--pg-dsn <dsn>] [--encrypt-key-hex <64-hex>] [--metrics-out <file>]
+            [--no-xattrs] [--pg-dsn <dsn>] [--encrypt-key-hex <64-hex>]
 
 Workspace lifecycle subcommands:
   init      --store <dir> --src <dir> [--branch main]
@@ -72,12 +72,6 @@ func die(err error) {
 	}
 }
 
-func maybeWriteMetrics(path string) {
-	if path != "" {
-		die(metrics.Default.WriteFile(path))
-	}
-}
-
 type wsMeta struct {
 	Store     string   `json:"store"`
 	Branch    string   `json:"branch"`
@@ -92,6 +86,15 @@ func main() {
 	if len(os.Args) < 2 || os.Args[1] == "-h" || os.Args[1] == "--help" {
 		usage()
 	}
+	rootCtx := context.Background()
+	shutdownMetrics, err := metrics.Init(rootCtx)
+	die(err)
+	defer func() {
+		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = shutdownMetrics(sctx)
+	}()
+
 	cmd := os.Args[1]
 	args := os.Args[2:]
 
@@ -124,7 +127,6 @@ func main() {
 		fileCacheKeepMode := fs.Bool("file-cache-keep-mode", false, "preserve file mode in --file-cache instead of 0444")
 		noXattrs := fs.Bool("no-xattrs", false, "skip user.* xattr capture for pure source repos")
 		encKeyHex := fs.String("encrypt-key-hex", "", "optional 64-hex AES-256-GCM key (or MUJO_ENCRYPT_KEY)")
-		metricsOut := fs.String("metrics-out", "", "optional Prometheus text metrics output path")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *branch == "" {
 			usage()
@@ -148,7 +150,6 @@ func main() {
 			EncryptKey:        encKey,
 		})
 		die(err)
-		maybeWriteMetrics(*metricsOut)
 		emitJSON(rep)
 
 	case "restore":
@@ -162,7 +163,6 @@ func main() {
 		readonlyBase := fs.Bool("readonly-base", false, "use O(1) hardlink from --file-cache for immutable OverlayFS lowerdirs")
 		noXattrs := fs.Bool("no-xattrs", false, "skip user.* xattr restore")
 		encKeyHex := fs.String("encrypt-key-hex", "", "optional 64-hex AES-256-GCM key (or MUJO_ENCRYPT_KEY)")
-		metricsOut := fs.String("metrics-out", "", "optional Prometheus text metrics output path")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *ref == "" || *out == "" {
 			usage()
@@ -180,7 +180,6 @@ func main() {
 			EncryptKey:        encKey,
 		})
 		die(err)
-		maybeWriteMetrics(*metricsOut)
 		emitJSON(rep)
 
 	case "merge":
@@ -214,7 +213,6 @@ func main() {
 		pgDSN := fs.String("pg-dsn", "", "optional PostgreSQL DSN for pgx/v5 metadata")
 		expectedParent := fs.String("parent", "", "optional expected branch head for PG CAS update")
 		encKeyHex := fs.String("encrypt-key-hex", "", "optional 64-hex AES-256-GCM key")
-		metricsOut := fs.String("metrics-out", "", "optional Prometheus text metrics output path")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *branch == "" || *endpoint == "" {
 			usage()
@@ -236,12 +234,7 @@ func main() {
 			die(pg.UpdateBranchHeadCAS(ctx, *branch, commit, *expectedParent))
 		}
 		m := ost.Metrics()
-		metrics.Default.S3HeadsTotal.Add(m.S3Heads)
-		metrics.Default.S3GetsTotal.Add(m.S3Gets)
-		metrics.Default.S3PutsTotal.Add(m.S3Puts)
-		metrics.Default.CacheHitsTotal.Add(m.CacheHits)
-		metrics.Default.CacheMissesTotal.Add(m.CacheMisses)
-		maybeWriteMetrics(*metricsOut)
+		metrics.RecordS3(rootCtx, m.S3Heads, m.S3Gets, m.S3Puts, m.CacheHits, m.CacheMisses)
 		emitJSON(m)
 
 	case "s3-pull":
@@ -261,7 +254,6 @@ func main() {
 		noXattrs := fs.Bool("no-xattrs", false, "skip user.* xattr restore")
 		pgDSN := fs.String("pg-dsn", "", "optional PostgreSQL DSN for pgx/v5 metadata")
 		encKeyHex := fs.String("encrypt-key-hex", "", "optional 64-hex AES-256-GCM key")
-		metricsOut := fs.String("metrics-out", "", "optional Prometheus text metrics output path")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *branch == "" || *endpoint == "" || *out == "" {
 			usage()
@@ -288,12 +280,7 @@ func main() {
 		})
 		die(err)
 		m := ost.Metrics()
-		metrics.Default.S3HeadsTotal.Add(m.S3Heads)
-		metrics.Default.S3GetsTotal.Add(m.S3Gets)
-		metrics.Default.S3PutsTotal.Add(m.S3Puts)
-		metrics.Default.CacheHitsTotal.Add(m.CacheHits)
-		metrics.Default.CacheMissesTotal.Add(m.CacheMisses)
-		maybeWriteMetrics(*metricsOut)
+		metrics.RecordS3(rootCtx, m.S3Heads, m.S3Gets, m.S3Puts, m.CacheHits, m.CacheMisses)
 		emitJSON(map[string]any{"restore": rep, "objectcas": m})
 
 	case "compact":
@@ -302,7 +289,6 @@ func main() {
 		threshold := fs.Float64("dead-threshold", 0.5, "dead byte ratio threshold")
 		encKeyHex := fs.String("encrypt-key-hex", "", "optional 64-hex AES-256-GCM key")
 		pgDSN := fs.String("pg-dsn", "", "optional PostgreSQL DSN to also purge expired PG pins")
-		metricsOut := fs.String("metrics-out", "", "optional Prometheus text metrics output path")
 		_ = fs.Parse(args)
 		if *storeDir == "" {
 			usage()
@@ -320,7 +306,6 @@ func main() {
 			die(err)
 			rep.ExpiredPinsPurged += uint64(n)
 		}
-		maybeWriteMetrics(*metricsOut)
 		emitJSON(rep)
 
 	case "pin":

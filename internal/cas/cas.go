@@ -1,6 +1,7 @@
 package cas
 
 import (
+	"context"
 	"crypto/cipher"
 	"encoding/hex"
 	"encoding/json"
@@ -704,6 +705,7 @@ func (s *LocalCAS) Export(opts ExportOptions) (*ExportReport, error) {
 		currentHead = strings.TrimSpace(string(b))
 	}
 	if opts.Parent != "" && currentHead != "" && currentHead != opts.Parent {
+		metrics.RecordCASConflict(context.Background())
 		return nil, fmt.Errorf("conflict: branch %q head is %q, expected parent %q", opts.Branch, currentHead, opts.Parent)
 	}
 
@@ -1090,7 +1092,7 @@ func (s *LocalCAS) Export(opts ExportOptions) (*ExportReport, error) {
 					return err
 				}
 				toWrite = encBuf
-				metrics.Default.EncryptedPacks.Add(1)
+				metrics.RecordEncryptedPack(context.Background())
 			}
 			if err := atomicWrite(packPath, toWrite); err != nil {
 				return err
@@ -1172,10 +1174,7 @@ func (s *LocalCAS) Export(opts ExportOptions) (*ExportReport, error) {
 
 	elapsed := time.Since(t0)
 	bRead := bytesRead.Load()
-	metrics.Default.ExportsTotal.Add(1)
-	metrics.Default.ExportBytesRead.Add(bRead)
-	metrics.Default.ExportBytesWritten.Add(bytesWritten)
-	metrics.Default.ExportDurationNS.Add(uint64(elapsed.Nanoseconds()))
+	metrics.RecordExport(context.Background(), bRead, bytesWritten, elapsed)
 
 	return &ExportReport{
 		Commit:       commitHash,
@@ -1525,11 +1524,7 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 
 	elapsed := time.Since(t0)
 	bRest := bytesRestored.Load()
-	metrics.Default.RestoresTotal.Add(1)
-	metrics.Default.RestoreBytesTotal.Add(bRest)
-	metrics.Default.RestoreDurationNS.Add(uint64(elapsed.Nanoseconds()))
-	metrics.Default.CacheHitsTotal.Add(cacheHits.Load())
-	metrics.Default.CacheMissesTotal.Add(cacheMisses.Load())
+	metrics.RecordRestore(context.Background(), bRest, cacheHits.Load(), cacheMisses.Load(), elapsed)
 
 	return &RestoreReport{
 		Commit:               commit,
@@ -1818,7 +1813,7 @@ func (s *LocalCAS) CompactWithOptions(deadThreshold float64, encryptKey []byte) 
 				return nil, err
 			}
 			toWrite = encBytes
-			metrics.Default.EncryptedPacks.Add(1)
+			metrics.RecordEncryptedPack(context.Background())
 		}
 		if err := atomicWrite(filepath.Join(s.Dir, "packs", newPID+".pack"), toWrite); err != nil {
 			return nil, err
@@ -1864,9 +1859,7 @@ func (s *LocalCAS) CompactWithOptions(deadThreshold float64, encryptKey []byte) 
 	}
 
 	elapsed := time.Since(t0)
-	metrics.Default.CompactsTotal.Add(1)
-	metrics.Default.ExpiredPinsPurged.Add(expiredPinsPurged)
-	metrics.Default.CompactDurationNS.Add(uint64(elapsed.Nanoseconds()))
+	metrics.RecordCompact(context.Background(), expiredPinsPurged, elapsed)
 
 	return &CompactReport{
 		PacksBefore:        packsBefore,

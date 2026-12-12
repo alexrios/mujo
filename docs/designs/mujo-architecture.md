@@ -66,7 +66,7 @@ flowchart TD
     OBJ["internal/objectcas (S3Client SigV4, PackCacheDir, ObjectCASStore)"]
     PG["internal/pgstore (pgx/v5 + sqlc: branches, commits, packs, reader_pins)"]
     MAN["internal/manifest (Deterministic SHA-256 Tree Verification)"]
-    MET["internal/metrics (Atomic Counters & Prometheus Exposition)"]
+    MET["internal/metrics (OpenTelemetry SDK & OTLP/HTTP -> otelcol)"]
 
     CLI --> OV
     CLI --> CAS
@@ -144,7 +144,7 @@ All core packages are implemented and verified in the `mujo` repository:
 1. `internal/cas/` — `LocalCAS`, FastCDC, `MJCM`/`MJCI`/`MJCE` codecs, XOR deltas, 3-way merge, TTL pins, compaction, queued exporter.
 2. `internal/objectcas/` — `S3Client` (SigV4), `ObjectCASStore` with `PackCacheDir` and concurrent pack upload, `LocalHTTPServer`.
 3. `internal/pgstore/` — `schema.sql`, `queries.sql`, `sqlc`-generated `pgx/v5` bindings, `PGMetaStore`.
-4. `internal/overlay/`, `internal/manifest/`, `internal/metrics/`, `cmd/mujo/` — CoW workspace backends, deterministic SHA-256 tree verification, Prometheus metrics, CLI.
+4. `internal/overlay/`, `internal/manifest/`, `internal/metrics/`, `cmd/mujo/` — CoW workspace backends, deterministic SHA-256 tree verification, OpenTelemetry OTLP metrics, CLI.
 
 ### Verification Plan
 
