@@ -2,6 +2,8 @@
 
 *無常 (impermanence): ephemeral workspaces, immutable checkpoints.*
 
+> Run parallel coding agents in instant throwaway workspaces and pay storage cost only for the changes you keep.
+
 ### Overview
 
 `mujo` is a pure-Go (`CGO_ENABLED=0`) static CLI and library that decouples **ephemeral workspace execution** from **immutable portable checkpoints**. It runs parallel coding agents on native Linux copy-on-write filesystems (OverlayFS or Btrfs) and exports only retained generations into a content-addressed, packed, deduplicated, optionally encrypted CAS backed by local disk or S3 + PostgreSQL.
