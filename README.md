@@ -21,6 +21,20 @@ Coupling a FUSE filesystem and database into the execution hot path taxes every 
 
 ### Usage
 
+#### Agent Skill Setup
+
+Build `mujo` and install the bundled skill so your coding agent or subagents can use it out of the box (compatible with Antigravity, Claude Code, Codex, and other `SKILL.md` harnesses):
+
+```bash
+mise run build
+mkdir -p ~/.agents/skills
+ln -s "$(pwd)/skills/mujo" ~/.agents/skills/mujo
+```
+
+Then try a first prompt with your agent:
+
+> Use the mujo skill to fork two isolated workspaces from this repo, test two different approaches to refactor the parser in parallel, discard the slower or failing attempt, and merge the winning branch back into main.
+
 #### Local Workspace Lifecycle
 
 ```bash
