@@ -33,7 +33,7 @@ ln -s "$(pwd)/skills/mujo" ~/.agents/skills/mujo
 
 Then try a first prompt with your agent:
 
-> Use the mujo skill to fork two isolated workspaces from this repo, benchmark two competing optimization hypotheses in parallel, discard the slower or failing attempt, and merge the winning branch back into main.
+> Use the mujo skill to fork two or more competing optimization hypotheses from this repo in parallel, benchmark each isolated workspace, discard the slower or failing attempts, and merge the winning branch back into main.
 
 #### Local Workspace Lifecycle
 

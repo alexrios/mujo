@@ -1,0 +1,100 @@
+#!/usr/bin/env sh
+set -eu
+
+REPO="alexrios/mujo"
+INSTALL_DIR="${MUJO_INSTALL_DIR:-$HOME/.local/bin}"
+VERSION="${MUJO_VERSION:-latest}"
+WITH_SKILL=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --with-skill) WITH_SKILL=1 ;;
+    --dir=*) INSTALL_DIR="${arg#--dir=}" ;;
+    --version=*) VERSION="${arg#--version=}" ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: install.sh [--dir=<path>] [--version=<vX.Y.Z|latest>] [--with-skill]
+
+Installs the mujo static Linux binary (and optionally the agent skill to ~/.agents/skills/mujo).
+Set GITHUB_TOKEN if downloading from a private repository.
+EOF
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
+
+OS="$(uname -s)"
+if [ "$OS" != "Linux" ]; then
+  echo "mujo requires Linux (detected: $OS)." >&2
+  exit 1
+fi
+
+ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|amd64) ARCH="amd64" ;;
+  aarch64|arm64) ARCH="arm64" ;;
+  *)
+    echo "Unsupported architecture: $ARCH (supported: amd64, arm64)." >&2
+    exit 1
+    ;;
+esac
+
+fetch() {
+  if [ -n "${GITHUB_TOKEN:-}" ]; then
+    curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "$@"
+  else
+    curl -fsSL "$@"
+  fi
+}
+
+if [ "$VERSION" = "latest" ]; then
+  TAG="$(fetch "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+  if [ -z "$TAG" ]; then
+    echo "Could not resolve latest release tag for $REPO (set MUJO_VERSION or GITHUB_TOKEN)." >&2
+    exit 1
+  fi
+else
+  TAG="$VERSION"
+fi
+
+VER_NO_V="${TAG#v}"
+ARCHIVE="mujo_${VER_NO_V}_linux_${ARCH}.tar.gz"
+BASE_URL="https://github.com/$REPO/releases/download/$TAG"
+
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR"' EXIT INT TERM
+
+echo "Downloading mujo $TAG ($ARCH)..."
+fetch "$BASE_URL/$ARCHIVE" -o "$TMPDIR/$ARCHIVE"
+fetch "$BASE_URL/checksums.txt" -o "$TMPDIR/checksums.txt"
+
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "$TMPDIR" && grep "  $ARCHIVE\$" checksums.txt | sha256sum -c - >/dev/null)
+else
+  echo "Warning: sha256sum not found, skipping checksum verification." >&2
+fi
+
+tar -xzf "$TMPDIR/$ARCHIVE" -C "$TMPDIR"
+mkdir -p "$INSTALL_DIR"
+install -m 0755 "$TMPDIR/mujo" "$INSTALL_DIR/mujo"
+echo "Installed mujo $TAG to $INSTALL_DIR/mujo"
+
+if [ "$WITH_SKILL" -eq 1 ]; then
+  SKILL_DIR="${MUJO_SKILL_DIR:-$HOME/.agents/skills/mujo}"
+  mkdir -p "$SKILL_DIR"
+  if [ -f "$TMPDIR/skills/mujo/SKILL.md" ]; then
+    cp "$TMPDIR/skills/mujo/SKILL.md" "$SKILL_DIR/SKILL.md"
+  else
+    fetch "https://raw.githubusercontent.com/$REPO/$TAG/skills/mujo/SKILL.md" -o "$SKILL_DIR/SKILL.md"
+  fi
+  echo "Installed agent skill to $SKILL_DIR/SKILL.md"
+fi
+
+case ":$PATH:" in
+  *":$INSTALL_DIR:"*) ;;
+  *) echo "Add $INSTALL_DIR to your PATH to run 'mujo' directly." ;;
+esac
