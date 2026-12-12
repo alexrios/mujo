@@ -1,0 +1,12 @@
+# Compiled binaries and build outputs
+/bin/
+*.exe
+*.test
+*.out
+*.prof
+
+# Local temporary work/cache directories
+.tmp/
+.*_tmp/
+tmp/
+.DS_Store

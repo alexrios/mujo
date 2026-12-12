@@ -1,0 +1,1931 @@
+package cas
+
+import (
+	"crypto/cipher"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/klauspost/compress/zstd"
+	"github.com/zeebo/blake3"
+	"golang.org/x/sys/unix"
+
+	"overlaycas-go/internal/metrics"
+	"overlaycas-go/internal/overlay"
+)
+
+const PackTargetBytes = 4 * 1024 * 1024
+
+var (
+	zstdEncPool = sync.Pool{
+		New: func() any {
+			enc, _ := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
+			return enc
+		},
+	}
+	zstdDecPool = sync.Pool{
+		New: func() any {
+			dec, _ := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+			return dec
+		},
+	}
+	chunkBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 65536)
+			return &b
+		},
+	}
+	processUmask uint32 = readProcessUmask()
+)
+
+// readProcessUmask reads the process umask thread-safely from /proc/self/status.
+func readProcessUmask() uint32 {
+	data, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0o022
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "Umask:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				if v, err := strconv.ParseUint(fields[1], 8, 32); err == nil {
+					return uint32(v)
+				}
+			}
+		}
+	}
+	return 0o022
+}
+
+type ChunkLoc struct {
+	PackID     string `json:"pack_id"`
+	Offset     uint64 `json:"offset"`
+	CompLen    uint32 `json:"comp_len"`
+	RawLen     uint32 `json:"raw_len"`
+	Compress   string `json:"compress"`
+	DeltaBase  Digest `json:"delta_base,omitempty"`
+	DeltaDepth uint8  `json:"delta_depth"`
+}
+
+type StoreIndex struct {
+	Chunks map[Digest]ChunkLoc `json:"chunks"`
+}
+
+type DataExtent struct {
+	Offset uint64   `json:"offset"`
+	Length uint64   `json:"length"`
+	Chunks []Digest `json:"chunks"`
+}
+
+type ManifestEntry struct {
+	Type       string            `json:"t"` // "D", "L", "F"
+	Mode       uint32            `json:"mode,omitempty"`
+	Size       uint64            `json:"size,omitempty"`
+	FileHash   Digest            `json:"file_hash,omitempty"`
+	Chunks     []Digest          `json:"chunks,omitempty"`
+	Extents    []DataExtent      `json:"extents,omitempty"`
+	HardlinkTo string            `json:"hardlink_to,omitempty"`
+	Target     string            `json:"target,omitempty"`
+	Xattrs     map[string]string `json:"xattrs,omitempty"`
+}
+
+type CommitManifest struct {
+	Parent  string                   `json:"parent,omitempty"`
+	Parents []string                 `json:"parents,omitempty"`
+	Entries map[string]ManifestEntry `json:"entries"`
+}
+
+type PinRecord struct {
+	ID        string    `json:"id"`
+	Commit    string    `json:"commit"`
+	Packs     []string  `json:"packs"`
+	ExpiresAt time.Time `json:"expires_at,omitempty"`
+}
+
+type ExportOptions struct {
+	Store             string
+	Branch            string
+	Base              string
+	Upper             string
+	Parent            string
+	ChunkKB           int
+	Chunker           string // "fastcdc" (default for >=128 KiB) | "fixed"
+	Compress          string // "zstd" | "none"
+	Deltas            bool
+	MaxDeltaChain     uint8
+	FileCache         string // optional local immutable file CAS cache
+	FileCacheKeepMode bool
+	NoXattrs          bool
+	EncryptKey        []byte // optional 32-byte AES-256-GCM key
+}
+
+type RestoreOptions struct {
+	Ref               string
+	Out               string
+	PrefetchList      string
+	FileCache         string
+	FileCacheKeepMode bool
+	ReadonlyBase      bool
+	NoXattrs          bool
+	EncryptKey        []byte // optional 32-byte AES-256-GCM key
+}
+
+type ExportReport struct {
+	Commit       string  `json:"commit"`
+	Branch       string  `json:"branch"`
+	BytesRead    uint64  `json:"bytes_read"`
+	BytesWritten uint64  `json:"bytes_written"`
+	ChunksTotal  uint64  `json:"chunks_total"`
+	ChunksNew    uint64  `json:"chunks_new"`
+	ChunksReused uint64  `json:"chunks_reused"`
+	DeltaChunks  uint64  `json:"delta_chunks"`
+	PacksWritten uint64  `json:"packs_written"`
+	SparseFiles  uint64  `json:"sparse_files"`
+	ElapsedMS    float64 `json:"elapsed_ms"`
+}
+
+type RestoreReport struct {
+	Commit               string  `json:"commit"`
+	FilesRestored        uint64  `json:"files_restored"`
+	BytesRestored        uint64  `json:"bytes_restored"`
+	ChunksRead           uint64  `json:"chunks_read"`
+	DeltaReconstructions uint64  `json:"delta_reconstructions"`
+	FileCacheHits        uint64  `json:"file_cache_hits"`
+	FileCacheMisses      uint64  `json:"file_cache_misses"`
+	SparseFiles          uint64  `json:"sparse_files"`
+	ElapsedMS            float64 `json:"elapsed_ms"`
+}
+
+type CompactReport struct {
+	PacksBefore        uint64  `json:"packs_before"`
+	PacksAfter         uint64  `json:"packs_after"`
+	PacksRepacked      uint64  `json:"packs_repacked"`
+	PacksDeleted       uint64  `json:"packs_deleted"`
+	PacksPinnedSkipped uint64  `json:"packs_pinned_skipped"`
+	ExpiredPinsPurged  uint64  `json:"expired_pins_purged"`
+	BytesReclaimed     uint64  `json:"bytes_reclaimed"`
+	ElapsedMS          float64 `json:"elapsed_ms"`
+}
+
+type LocalCAS struct {
+	Dir string
+}
+
+func NewLocalCAS(dir string) *LocalCAS {
+	return &LocalCAS{Dir: dir}
+}
+
+func (s *LocalCAS) ensureDirs() error {
+	for _, sub := range []string{"packs", "manifests", "refs", "pins"} {
+		if err := os.MkdirAll(filepath.Join(s.Dir, sub), 0o755); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *LocalCAS) lock() (*os.File, error) {
+	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(s.Dir, "store.lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("flock failed: %w", err)
+	}
+	return f, nil
+}
+
+func unlock(f *os.File) {
+	if f != nil {
+		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		_ = f.Close()
+	}
+}
+
+func atomicWrite(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, fmt.Sprintf(".tmp.%s.%d.%d", filepath.Base(path), os.Getpid(), time.Now().UnixNano()))
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func (s *LocalCAS) loadIndex() (*StoreIndex, error) {
+	p := filepath.Join(s.Dir, "index.json")
+	data, err := os.ReadFile(p)
+	if os.IsNotExist(err) {
+		return &StoreIndex{Chunks: make(map[Digest]ChunkLoc)}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return DecodeIndex(data)
+}
+
+func (s *LocalCAS) saveIndex(idx *StoreIndex) error {
+	data, err := EncodeIndexOVCI(idx)
+	if err != nil {
+		return err
+	}
+	return atomicWrite(filepath.Join(s.Dir, "index.json"), data)
+}
+
+func (s *LocalCAS) loadManifest(commit string) (*CommitManifest, error) {
+	data, err := os.ReadFile(filepath.Join(s.Dir, "manifests", commit+".json"))
+	if err != nil {
+		return nil, err
+	}
+	return DecodeManifest(data)
+}
+
+func (s *LocalCAS) ResolveRef(ref string) (string, error) {
+	if data, err := os.ReadFile(filepath.Join(s.Dir, "refs", ref)); err == nil {
+		return strings.TrimSpace(string(data)), nil
+	}
+	if _, err := os.Stat(filepath.Join(s.Dir, "manifests", ref+".json")); err == nil {
+		return ref, nil
+	}
+	return "", fmt.Errorf("unknown ref or commit: %s", ref)
+}
+
+func (s *LocalCAS) Branches() (map[string]string, error) {
+	res := make(map[string]string)
+	entries, err := os.ReadDir(filepath.Join(s.Dir, "refs"))
+	if os.IsNotExist(err) {
+		return res, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, de := range entries {
+		if de.IsDir() || strings.HasPrefix(de.Name(), ".") {
+			continue
+		}
+		if b, err := os.ReadFile(filepath.Join(s.Dir, "refs", de.Name())); err == nil {
+			res[de.Name()] = strings.TrimSpace(string(b))
+		}
+	}
+	return res, nil
+}
+
+type sharedDecryptedPacks struct {
+	mu    sync.RWMutex
+	packs map[string][]byte
+}
+
+func newSharedDecryptedPacks() *sharedDecryptedPacks {
+	return &sharedDecryptedPacks{packs: make(map[string][]byte)}
+}
+
+type packReaderCache struct {
+	dir        string
+	encryptKey []byte
+	gcm        cipher.AEAD
+	files      map[string]*os.File
+	shared     *sharedDecryptedPacks
+}
+
+func newPackReaderCache(dir string, encryptKey []byte) *packReaderCache {
+	return newPackReaderCacheShared(dir, encryptKey, newSharedDecryptedPacks())
+}
+
+func newPackReaderCacheShared(dir string, encryptKey []byte, shared *sharedDecryptedPacks) *packReaderCache {
+	var gcm cipher.AEAD
+	if len(encryptKey) == 32 {
+		gcm, _ = newPackGCM(encryptKey)
+	}
+	return &packReaderCache{
+		dir:        dir,
+		encryptKey: encryptKey,
+		gcm:        gcm,
+		files:      make(map[string]*os.File),
+		shared:     shared,
+	}
+}
+
+func (p *packReaderCache) readAt(packID string, dst []byte, offset uint64) error {
+	p.shared.mu.RLock()
+	plain, ok := p.shared.packs[packID]
+	p.shared.mu.RUnlock()
+	if ok {
+		end := int(offset) + len(dst)
+		if end > len(plain) {
+			return fmt.Errorf("corruption: offset out of bounds in encrypted pack %s", packID)
+		}
+		copy(dst, plain[offset:end])
+		return nil
+	}
+	f, ok := p.files[packID]
+	if !ok {
+		path := filepath.Join(p.dir, "packs", packID+".pack")
+		var err error
+		f, err = os.Open(path)
+		if err != nil {
+			return fmt.Errorf("corruption: missing pack %s: %w", packID, err)
+		}
+		var magic [5]byte
+		n, _ := f.ReadAt(magic[:], 0)
+		if n == 5 && IsEncryptedPack(magic[:]) {
+			info, serr := f.Stat()
+			if serr != nil {
+				_ = f.Close()
+				return fmt.Errorf("corruption: stat encrypted pack %s: %w", packID, serr)
+			}
+			raw := make([]byte, info.Size())
+			_, rerr := io.ReadFull(f, raw)
+			_ = f.Close()
+			if rerr != nil {
+				return fmt.Errorf("corruption: read encrypted pack %s: %w", packID, rerr)
+			}
+			plain, derr := DecryptPackInPlace(raw, p.gcm)
+			if derr != nil {
+				return derr
+			}
+			p.shared.mu.Lock()
+			p.shared.packs[packID] = plain
+			p.shared.mu.Unlock()
+			end := int(offset) + len(dst)
+			if end > len(plain) {
+				return fmt.Errorf("corruption: offset out of bounds in encrypted pack %s", packID)
+			}
+			copy(dst, plain[offset:end])
+			return nil
+		}
+		p.files[packID] = f
+	}
+	if _, err := f.ReadAt(dst, int64(offset)); err != nil {
+		return fmt.Errorf("corruption: read pack %s: %w", packID, err)
+	}
+	return nil
+}
+
+func (p *packReaderCache) close() {
+	for _, f := range p.files {
+		_ = f.Close()
+	}
+}
+
+// readChunkRawInto decodes digest into caller-owned dst[:0] (reusing capacity to avoid per-chunk allocs).
+func (s *LocalCAS) readChunkRawInto(idx *StoreIndex, digest Digest, dec *zstd.Decoder, pcache *packReaderCache, dst []byte, deltaCount *atomic.Uint64) ([]byte, error) {
+	var chainBuf [8]ChunkLoc
+	chain := chainBuf[:0]
+	cur := digest
+	for hops := 0; ; hops++ {
+		loc, ok := idx.Chunks[cur]
+		if !ok {
+			return nil, fmt.Errorf("missing chunk in index: %s", cur.Hex())
+		}
+		chain = append(chain, loc)
+		if loc.DeltaBase.IsZero() {
+			break
+		}
+		if hops > 16 {
+			return nil, fmt.Errorf("delta chain cycle/overflow at %s", cur.Hex())
+		}
+		cur = loc.DeltaBase
+	}
+
+	bufPtr := chunkBufPool.Get().(*[]byte)
+	defer chunkBufPool.Put(bufPtr)
+
+	var current []byte
+	for i := len(chain) - 1; i >= 0; i-- {
+		loc := chain[i]
+		buf := *bufPtr
+		if cap(buf) < int(loc.CompLen) {
+			buf = make([]byte, loc.CompLen)
+			*bufPtr = buf
+		} else {
+			buf = buf[:loc.CompLen]
+		}
+		if pcache != nil {
+			if err := pcache.readAt(loc.PackID, buf, loc.Offset); err != nil {
+				return nil, err
+			}
+		} else {
+			tmpCache := newPackReaderCache(s.Dir, nil)
+			err := tmpCache.readAt(loc.PackID, buf, loc.Offset)
+			tmpCache.close()
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		if i == len(chain)-1 {
+			if loc.Compress == "zstd" {
+				var derr error
+				current, derr = dec.DecodeAll(buf, dst[:0])
+				if derr != nil {
+					return nil, fmt.Errorf("corruption: zstd decompress: %w", derr)
+				}
+			} else {
+				current = append(dst[:0], buf...)
+			}
+		} else {
+			var payload []byte
+			if loc.Compress == "zstd" {
+				var derr error
+				payload, derr = dec.DecodeAll(buf, nil)
+				if derr != nil {
+					return nil, fmt.Errorf("corruption: zstd decompress: %w", derr)
+				}
+			} else {
+				payload = buf
+			}
+			var aerr error
+			current, aerr = ApplyXORDelta(current, payload)
+			if aerr != nil {
+				return nil, aerr
+			}
+			if deltaCount != nil {
+				deltaCount.Add(1)
+			}
+		}
+	}
+
+	actual := Digest(blake3.Sum256(current))
+	if actual != digest {
+		return nil, fmt.Errorf("corruption: chunk hash mismatch expected %s got %s", digest.Hex(), actual.Hex())
+	}
+	return current, nil
+}
+
+func merkleFileHash(digests []Digest) Digest {
+	if len(digests) == 0 {
+		return Digest(blake3.Sum256(nil))
+	}
+	if len(digests) == 1 {
+		return digests[0]
+	}
+	h := blake3.New()
+	for i := range digests {
+		_, _ = h.Write(digests[i][:])
+	}
+	var out Digest
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func fileCachePath(cacheDir string, fileHash Digest) string {
+	h := fileHash.Hex()
+	return filepath.Join(cacheDir, h[:2], h)
+}
+
+func populateFileCache(cacheDir string, fileHash Digest, srcPath string, mode uint32, keepMode bool) {
+	if cacheDir == "" || fileHash.IsZero() {
+		return
+	}
+	dst := fileCachePath(cacheDir, fileHash)
+	if _, err := os.Stat(dst); err == nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+	targetMode := os.FileMode(0o444)
+	if keepMode {
+		targetMode = os.FileMode(mode & 0o777)
+	}
+	tmp := fmt.Sprintf("%s.tmp.%d.%d", dst, os.Getpid(), time.Now().UnixNano())
+	sf, err := os.Open(srcPath)
+	if err != nil {
+		return
+	}
+	df, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, targetMode)
+	if err != nil {
+		sf.Close()
+		return
+	}
+	if err := unix.IoctlFileClone(int(df.Fd()), int(sf.Fd())); err != nil {
+		_, _ = io.Copy(df, sf)
+	}
+	sf.Close()
+	_ = df.Close()
+	_ = os.Chmod(tmp, targetMode)
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+type walkedItem struct {
+	rel  string
+	full string
+	info os.FileInfo
+}
+
+func walkTreeEntries(root string) ([]walkedItem, []string, []string, error) {
+	var items []walkedItem
+	whSet := make(map[string]struct{})
+	opqSet := make(map[string]struct{})
+
+	if data, err := os.ReadFile(filepath.Join(root, overlay.WhiteoutsFile)); err == nil {
+		var loaded []string
+		if err := json.Unmarshal(data, &loaded); err == nil {
+			for _, w := range loaded {
+				whSet[w] = struct{}{}
+			}
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(root, overlay.OpaqueDirsFile)); err == nil {
+		var loaded []string
+		if err := json.Unmarshal(data, &loaded); err == nil {
+			for _, o := range loaded {
+				opqSet[o] = struct{}{}
+			}
+		}
+	}
+
+	stack := []string{""}
+	for len(stack) > 0 {
+		relDir := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		dirPath := root
+		if relDir != "" {
+			dirPath = filepath.Join(root, relDir)
+		}
+		entries, err := os.ReadDir(dirPath)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		for _, de := range entries {
+			name := de.Name()
+			if relDir == "" && (name == overlay.WhiteoutsFile || name == overlay.OpaqueDirsFile) {
+				continue
+			}
+			if name == ".wh..wh..opq" {
+				if relDir != "" {
+					opqSet[filepath.ToSlash(relDir)] = struct{}{}
+				}
+				continue
+			}
+			if strings.HasPrefix(name, ".wh.") {
+				target := strings.TrimPrefix(name, ".wh.")
+				whRel := target
+				if relDir != "" {
+					whRel = filepath.ToSlash(filepath.Join(relDir, target))
+				}
+				whSet[whRel] = struct{}{}
+				continue
+			}
+			full := filepath.Join(dirPath, name)
+			relPath := name
+			if relDir != "" {
+				relPath = filepath.Join(relDir, name)
+			}
+			info, err := os.Lstat(full)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && (st.Mode&syscall.S_IFMT) == syscall.S_IFCHR && unix.Major(uint64(st.Rdev)) == 0 && unix.Minor(uint64(st.Rdev)) == 0 {
+				whSet[filepath.ToSlash(relPath)] = struct{}{}
+				continue
+			}
+			if info.IsDir() {
+				stack = append(stack, relPath)
+			}
+			items = append(items, walkedItem{rel: filepath.ToSlash(relPath), full: full, info: info})
+		}
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].rel < items[j].rel })
+	var whs, opqs []string
+	for k := range whSet {
+		whs = append(whs, k)
+	}
+	for k := range opqSet {
+		opqs = append(opqs, k)
+	}
+	sort.Strings(whs)
+	sort.Strings(opqs)
+	return items, whs, opqs, nil
+}
+
+type preparedChunk struct {
+	digest     Digest
+	payload    []byte
+	rawLen     uint32
+	compress   string
+	deltaBase  Digest
+	deltaDepth uint8
+}
+
+type fileJob struct {
+	rel        string
+	parent     string
+	baseName   string
+	full       string
+	mode       uint32
+	size       uint64
+	blocks     int64
+	xattrs     map[string]string
+	prevChunks []Digest
+}
+
+type fileResult struct {
+	rel       string
+	entry     ManifestEntry
+	newChunks []preparedChunk
+}
+
+// fdReader wraps a raw unix file descriptor for zero-allocation io.Reader (no os.File finalizer).
+type fdReader struct{ fd int }
+
+func (r fdReader) Read(p []byte) (int, error) {
+	n, err := unix.Read(r.fd, p)
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		return 0, io.EOF
+	}
+	return n, nil
+}
+
+func (s *LocalCAS) Export(opts ExportOptions) (*ExportReport, error) {
+	t0 := time.Now()
+	if opts.ChunkKB <= 0 {
+		opts.ChunkKB = 64
+	}
+	if opts.Compress == "" {
+		opts.Compress = "zstd"
+	}
+	if opts.MaxDeltaChain == 0 {
+		opts.MaxDeltaChain = 4
+	}
+
+	lk, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock(lk)
+	if err := s.ensureDirs(); err != nil {
+		return nil, err
+	}
+
+	idx, err := s.loadIndex()
+	if err != nil {
+		return nil, err
+	}
+
+	refPath := filepath.Join(s.Dir, "refs", opts.Branch)
+	var currentHead string
+	if b, err := os.ReadFile(refPath); err == nil {
+		currentHead = strings.TrimSpace(string(b))
+	}
+	if opts.Parent != "" && currentHead != "" && currentHead != opts.Parent {
+		return nil, fmt.Errorf("conflict: branch %q head is %q, expected parent %q", opts.Branch, currentHead, opts.Parent)
+	}
+
+	parentCommit := opts.Parent
+	if parentCommit == "" {
+		parentCommit = currentHead
+	}
+	parentEntries := make(map[string]ManifestEntry)
+	if parentCommit != "" {
+		pm, err := s.loadManifest(parentCommit)
+		if err != nil {
+			return nil, err
+		}
+		parentEntries = pm.Entries
+	}
+	entries := make(map[string]ManifestEntry)
+	if opts.Upper != "" {
+		for k, v := range parentEntries {
+			entries[k] = v
+		}
+	}
+
+	scanRoot := opts.Upper
+	if scanRoot == "" {
+		scanRoot = opts.Base
+	}
+	if scanRoot == "" {
+		return nil, fmt.Errorf("export requires --upper or --base")
+	}
+
+	items, whiteouts, opaqueDirs, err := walkTreeEntries(scanRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, opq := range opaqueDirs {
+		prefix := opq + "/"
+		for k := range entries {
+			if strings.HasPrefix(k, prefix) {
+				delete(entries, k)
+			}
+		}
+	}
+	for _, wh := range whiteouts {
+		prefix := wh + "/"
+		for k := range entries {
+			if k == wh || strings.HasPrefix(k, prefix) {
+				delete(entries, k)
+			}
+		}
+	}
+
+	seenInodes := make(map[[2]uint64]string)
+	var jobs []fileJob
+	srcDirs := map[string]struct{}{".": {}}
+
+	for _, it := range items {
+		mode := uint32(it.info.Mode().Perm())
+		var xattrs map[string]string
+		if !opts.NoXattrs {
+			xattrs = ReadUserXattrs(it.full)
+		}
+		if it.info.IsDir() {
+			entries[it.rel] = ManifestEntry{Type: "D", Mode: mode, Xattrs: xattrs}
+			srcDirs[it.rel] = struct{}{}
+		} else if it.info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(it.full)
+			if err != nil {
+				return nil, err
+			}
+			entries[it.rel] = ManifestEntry{Type: "L", Target: target, Xattrs: xattrs}
+		} else if it.info.Mode().IsRegular() {
+			var blocks int64
+			if st, ok := it.info.Sys().(*syscall.Stat_t); ok {
+				blocks = st.Blocks
+				if st.Nlink > 1 {
+					key := [2]uint64{uint64(st.Dev), uint64(st.Ino)}
+					if anchor, exists := seenInodes[key]; exists {
+						entries[it.rel] = ManifestEntry{
+							Type:       "F",
+							Mode:       mode,
+							Size:       uint64(it.info.Size()),
+							HardlinkTo: anchor,
+							Xattrs:     xattrs,
+						}
+						continue
+					}
+					seenInodes[key] = it.rel
+				}
+			}
+			var prev []Digest
+			if pe, ok := parentEntries[it.rel]; ok && pe.Type == "F" {
+				prev = pe.Chunks
+			}
+			parentRel := filepath.ToSlash(filepath.Dir(filepath.FromSlash(it.rel)))
+			srcDirs[parentRel] = struct{}{}
+			jobs = append(jobs, fileJob{
+				rel:        it.rel,
+				parent:     parentRel,
+				baseName:   filepath.Base(filepath.FromSlash(it.rel)),
+				full:       it.full,
+				mode:       mode,
+				size:       uint64(it.info.Size()),
+				blocks:     blocks,
+				xattrs:     xattrs,
+				prevChunks: prev,
+			})
+		}
+	}
+
+	// Open parent dir FDs once for unix.Openat on Export (eliminates os.newFile + full-path walks)
+	srcDirFDs := make(map[string]int, len(srcDirs))
+	for drel := range srcDirs {
+		dpath := scanRoot
+		if drel != "." {
+			dpath = filepath.Join(scanRoot, filepath.FromSlash(drel))
+		}
+		if fd, err := unix.Open(dpath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0); err == nil {
+			srcDirFDs[drel] = fd
+		}
+	}
+	defer func() {
+		for _, fd := range srcDirFDs {
+			_ = unix.Close(fd)
+		}
+	}()
+
+	chunkSize := opts.ChunkKB * 1024
+	var bytesRead, chunksTotal, chunksReused, deltaChunks, sparseFiles atomic.Uint64
+	results := make([]fileResult, len(jobs))
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	jobCh := make(chan int, len(jobs))
+	for i := range jobs {
+		jobCh <- i
+	}
+	close(jobCh)
+
+	var wg sync.WaitGroup
+	var firstErr error
+	var errOnce sync.Once
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			enc := zstdEncPool.Get().(*zstd.Encoder)
+			defer zstdEncPool.Put(enc)
+			dec := zstdDecPool.Get().(*zstd.Decoder)
+			defer zstdDecPool.Put(dec)
+			pcache := newPackReaderCache(s.Dir, opts.EncryptKey)
+			defer pcache.close()
+
+			buf := make([]byte, chunkSize)
+			compBuf := make([]byte, 0, chunkSize+1024)
+			deltaCompBuf := make([]byte, 0, chunkSize+1024)
+			baseReadBuf := make([]byte, 0, chunkSize)
+			var streamBuf []byte
+
+			processChunk := func(raw []byte, prevDig Digest, newChunks *[]preparedChunk) Digest {
+				bytesRead.Add(uint64(len(raw)))
+				chunksTotal.Add(1)
+				dig := Digest(blake3.Sum256(raw))
+
+				if _, exists := idx.Chunks[dig]; exists {
+					chunksReused.Add(1)
+					return dig
+				}
+				var chosenSlice []byte
+				if opts.Compress == "zstd" {
+					compBuf = enc.EncodeAll(raw, compBuf[:0])
+					chosenSlice = compBuf
+				} else {
+					chosenSlice = raw
+				}
+				chosenBase := ZeroDigest
+				var chosenDepth uint8
+
+				if opts.Deltas && !prevDig.IsZero() {
+					if baseLoc, ok := idx.Chunks[prevDig]; ok && baseLoc.DeltaDepth < opts.MaxDeltaChain {
+						if baseRaw, err := s.readChunkRawInto(idx, prevDig, dec, pcache, baseReadBuf, nil); err == nil {
+							baseReadBuf = baseRaw
+							deltaRaw := EncodeXORDelta(baseRaw, raw)
+							var deltaSlice []byte
+							if opts.Compress == "zstd" {
+								deltaCompBuf = enc.EncodeAll(deltaRaw, deltaCompBuf[:0])
+								deltaSlice = deltaCompBuf
+							} else {
+								deltaSlice = deltaRaw
+							}
+							if len(deltaSlice)*100 < len(chosenSlice)*85 {
+								chosenSlice = deltaSlice
+								chosenBase = prevDig
+								chosenDepth = baseLoc.DeltaDepth + 1
+								deltaChunks.Add(1)
+							}
+						}
+					}
+				}
+				payloadCopy := make([]byte, len(chosenSlice))
+				copy(payloadCopy, chosenSlice)
+				*newChunks = append(*newChunks, preparedChunk{
+					digest:     dig,
+					payload:    payloadCopy,
+					rawLen:     uint32(len(raw)),
+					compress:   opts.Compress,
+					deltaBase:  chosenBase,
+					deltaDepth: chosenDepth,
+				})
+				return dig
+			}
+
+			for ji := range jobCh {
+				job := jobs[ji]
+
+				// Sparse file path (only entered when st.Blocks*512 < st.Size)
+				if job.size > 0 && job.blocks*512 < int64(job.size) {
+					f, err := os.Open(job.full)
+					if err != nil {
+						errOnce.Do(func() { firstErr = err })
+						return
+					}
+					if rawExtents, isSparse := DetectSparseExtents(f, job.size, job.blocks); isSparse {
+						sparseFiles.Add(1)
+						var newChunks []preparedChunk
+						extents := make([]DataExtent, 0, len(rawExtents))
+						for _, re := range rawExtents {
+							var extDigests []Digest
+							remaining := re.Length
+							off := int64(re.Offset)
+							for remaining > 0 {
+								toRead := chunkSize
+								if uint64(toRead) > remaining {
+									toRead = int(remaining)
+								}
+								n, rerr := f.ReadAt(buf[:toRead], off)
+								if n == 0 && rerr != nil {
+									break
+								}
+								extDigests = append(extDigests, processChunk(buf[:n], ZeroDigest, &newChunks))
+								off += int64(n)
+								remaining -= uint64(n)
+							}
+							extents = append(extents, DataExtent{
+								Offset: re.Offset,
+								Length: re.Length,
+								Chunks: extDigests,
+							})
+						}
+						f.Close()
+						results[ji] = fileResult{
+							rel: job.rel,
+							entry: ManifestEntry{
+								Type:    "F",
+								Mode:    job.mode,
+								Size:    job.size,
+								Extents: extents,
+								Xattrs:  job.xattrs,
+							},
+							newChunks: newChunks,
+						}
+						continue
+					}
+					f.Close()
+				}
+
+				// Fast path: unix.Openat + unix.Read + unix.Close (no os.File alloc or finalizer)
+				var fd int
+				var err error
+				if dirFD, ok := srcDirFDs[job.parent]; ok {
+					fd, err = unix.Openat(dirFD, job.baseName, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+				} else {
+					fd, err = unix.Open(job.full, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+				}
+				if err != nil {
+					errOnce.Do(func() { firstErr = err })
+					return
+				}
+
+				var digests []Digest
+				var newChunks []preparedChunk
+				useFastCDC := (opts.Chunker == "" || opts.Chunker == "fastcdc") && job.size >= FastCDCThreshold
+				chunkIdx := 0
+				if useFastCDC {
+					if streamBuf == nil {
+						streamBuf = make([]byte, fastCDCStreamBuf)
+					}
+					err = StreamFastCDC(fdReader{fd: fd}, streamBuf, func(raw []byte) error {
+						prevDig := ZeroDigest
+						if chunkIdx < len(job.prevChunks) {
+							prevDig = job.prevChunks[chunkIdx]
+						}
+						digests = append(digests, processChunk(raw, prevDig, &newChunks))
+						chunkIdx++
+						return nil
+					})
+					_ = unix.Close(fd)
+					if err != nil {
+						errOnce.Do(func() { firstErr = err })
+						return
+					}
+				} else {
+					r := fdReader{fd: fd}
+					for {
+						n, rerr := io.ReadFull(r, buf)
+						if n == 0 && (rerr == io.EOF || rerr == io.ErrUnexpectedEOF) {
+							break
+						}
+						if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+							_ = unix.Close(fd)
+							errOnce.Do(func() { firstErr = rerr })
+							return
+						}
+						prevDig := ZeroDigest
+						if chunkIdx < len(job.prevChunks) {
+							prevDig = job.prevChunks[chunkIdx]
+						}
+						digests = append(digests, processChunk(buf[:n], prevDig, &newChunks))
+						chunkIdx++
+						if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+							break
+						}
+					}
+					_ = unix.Close(fd)
+				}
+
+				fh := merkleFileHash(digests)
+				if opts.FileCache != "" {
+					populateFileCache(opts.FileCache, fh, job.full, job.mode, opts.FileCacheKeepMode)
+				}
+				results[ji] = fileResult{
+					rel: job.rel,
+					entry: ManifestEntry{
+						Type:     "F",
+						Mode:     job.mode,
+						Size:     job.size,
+						FileHash: fh,
+						Chunks:   digests,
+						Xattrs:   job.xattrs,
+					},
+					newChunks: newChunks,
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+
+	packBuf := make([]byte, 0, PackTargetBytes)
+	var encBuf []byte
+	var exportGCM cipher.AEAD
+	if len(opts.EncryptKey) == 32 {
+		var gerr error
+		exportGCM, gerr = newPackGCM(opts.EncryptKey)
+		if gerr != nil {
+			return nil, gerr
+		}
+	}
+	type packItem struct {
+		dig Digest
+		loc ChunkLoc
+	}
+	var packItems []packItem
+	var chunksNew, packsWritten, bytesWritten uint64
+
+	flushPack := func() error {
+		if len(packItems) == 0 {
+			return nil
+		}
+		sum := blake3.Sum256(packBuf)
+		packID := hex.EncodeToString(sum[:16])
+		packPath := filepath.Join(s.Dir, "packs", packID+".pack")
+		if _, err := os.Stat(packPath); os.IsNotExist(err) {
+			toWrite := packBuf
+			if exportGCM != nil {
+				var err error
+				encBuf, err = EncryptPackInto(encBuf[:0], packBuf, exportGCM)
+				if err != nil {
+					return err
+				}
+				toWrite = encBuf
+				metrics.Default.EncryptedPacks.Add(1)
+			}
+			if err := atomicWrite(packPath, toWrite); err != nil {
+				return err
+			}
+			packsWritten++
+			bytesWritten += uint64(len(toWrite))
+		}
+		for _, pi := range packItems {
+			pi.loc.PackID = packID
+			if _, exists := idx.Chunks[pi.dig]; !exists {
+				idx.Chunks[pi.dig] = pi.loc
+			}
+		}
+		packBuf = packBuf[:0]
+		packItems = packItems[:0]
+		return nil
+	}
+
+	staged := make(map[Digest]struct{})
+	for _, fr := range results {
+		entries[fr.rel] = fr.entry
+		for _, c := range fr.newChunks {
+			if _, exists := idx.Chunks[c.digest]; exists {
+				chunksReused.Add(1)
+				continue
+			}
+			if _, dup := staged[c.digest]; dup {
+				chunksReused.Add(1)
+				continue
+			}
+			staged[c.digest] = struct{}{}
+			off := uint64(len(packBuf))
+			packBuf = append(packBuf, c.payload...)
+			packItems = append(packItems, packItem{
+				dig: c.digest,
+				loc: ChunkLoc{
+					Offset:     off,
+					CompLen:    uint32(len(c.payload)),
+					RawLen:     c.rawLen,
+					Compress:   c.compress,
+					DeltaBase:  c.deltaBase,
+					DeltaDepth: c.deltaDepth,
+				},
+			})
+			chunksNew++
+			if len(packBuf) >= PackTargetBytes {
+				if err := flushPack(); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	if err := flushPack(); err != nil {
+		return nil, err
+	}
+
+	if err := s.saveIndex(idx); err != nil {
+		return nil, err
+	}
+
+	var parents []string
+	if parentCommit != "" {
+		parents = []string{parentCommit}
+	}
+	man := CommitManifest{Parent: parentCommit, Parents: parents, Entries: entries}
+	manBytes, err := EncodeManifestOVCM(&man)
+	if err != nil {
+		return nil, err
+	}
+	csum := blake3.Sum256(manBytes)
+	commitHash := hex.EncodeToString(csum[:])
+	if err := atomicWrite(filepath.Join(s.Dir, "manifests", commitHash+".json"), manBytes); err != nil {
+		return nil, err
+	}
+	bytesWritten += uint64(len(manBytes))
+	if err := atomicWrite(refPath, []byte(commitHash)); err != nil {
+		return nil, err
+	}
+
+	elapsed := time.Since(t0)
+	bRead := bytesRead.Load()
+	metrics.Default.ExportsTotal.Add(1)
+	metrics.Default.ExportBytesRead.Add(bRead)
+	metrics.Default.ExportBytesWritten.Add(bytesWritten)
+	metrics.Default.ExportDurationNS.Add(uint64(elapsed.Nanoseconds()))
+
+	return &ExportReport{
+		Commit:       commitHash,
+		Branch:       opts.Branch,
+		BytesRead:    bRead,
+		BytesWritten: bytesWritten,
+		ChunksTotal:  chunksTotal.Load(),
+		ChunksNew:    chunksNew,
+		ChunksReused: chunksReused.Load(),
+		DeltaChunks:  deltaChunks.Load(),
+		PacksWritten: packsWritten,
+		SparseFiles:  sparseFiles.Load(),
+		ElapsedMS:    float64(elapsed.Nanoseconds()) / 1e6,
+	}, nil
+}
+
+func (s *LocalCAS) Restore(ref, out, prefetchList string) (*RestoreReport, error) {
+	return s.RestoreWithOptions(RestoreOptions{
+		Ref:          ref,
+		Out:          out,
+		PrefetchList: prefetchList,
+	})
+}
+
+// RestoreWithOptions implements directory-sharded workers (eliminating ext4 i_rwsem
+// contention), umask-aware Fchmod skipping, pooled zstd.Decoder + chunk buffers,
+// --file-cache + --readonly-base, and sparse + user.* xattrs.
+func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, error) {
+	t0 := time.Now()
+	idx, err := s.loadIndex()
+	if err != nil {
+		return nil, err
+	}
+	commit, err := s.ResolveRef(opts.Ref)
+	if err != nil {
+		return nil, err
+	}
+	man, err := s.loadManifest(commit)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(opts.Out, 0o755); err != nil {
+		return nil, err
+	}
+
+	prefetchSet := make(map[string]struct{})
+	if opts.PrefetchList != "" {
+		if data, err := os.ReadFile(opts.PrefetchList); err == nil {
+			for _, line := range strings.Split(string(data), "\n") {
+				line = strings.TrimSpace(line)
+				if line != "" {
+					prefetchSet[line] = struct{}{}
+				}
+			}
+		}
+	}
+
+	type regFile struct {
+		rel      string
+		parent   string
+		baseName string
+		mode     uint32
+		size     uint64
+		fileHash Digest
+		chunks   []Digest
+		extents  []DataExtent
+		xattrs   map[string]string
+	}
+	dirBuckets := make(map[string][]regFile)
+	var hardlinks [][2]string
+	neededDirs := map[string]struct{}{".": {}}
+	var totalRegFiles uint64
+
+	keys := make([]string, 0, len(man.Entries))
+	for k := range man.Entries {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, rel := range keys {
+		e := man.Entries[rel]
+		dst := filepath.Join(opts.Out, filepath.FromSlash(rel))
+		switch e.Type {
+		case "D":
+			if err := os.MkdirAll(dst, os.FileMode(e.Mode)); err != nil {
+				return nil, err
+			}
+			_ = os.Chmod(dst, os.FileMode(e.Mode))
+			if !opts.NoXattrs && len(e.Xattrs) > 0 {
+				_ = WriteUserXattrs(dst, e.Xattrs)
+			}
+			neededDirs[rel] = struct{}{}
+		case "L":
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return nil, err
+			}
+			_ = os.Remove(dst)
+			if err := os.Symlink(e.Target, dst); err != nil {
+				return nil, err
+			}
+			if !opts.NoXattrs && len(e.Xattrs) > 0 {
+				_ = WriteUserXattrs(dst, e.Xattrs)
+			}
+		case "F":
+			parentRel := filepath.ToSlash(filepath.Dir(filepath.FromSlash(rel)))
+			if parentRel != "." {
+				if _, ok := neededDirs[parentRel]; !ok {
+					if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+						return nil, err
+					}
+					neededDirs[parentRel] = struct{}{}
+				}
+			}
+			if e.HardlinkTo != "" {
+				hardlinks = append(hardlinks, [2]string{rel, e.HardlinkTo})
+			} else {
+				dirBuckets[parentRel] = append(dirBuckets[parentRel], regFile{
+					rel:      rel,
+					parent:   parentRel,
+					baseName: filepath.Base(filepath.FromSlash(rel)),
+					mode:     e.Mode,
+					size:     e.Size,
+					fileHash: e.FileHash,
+					chunks:   e.Chunks,
+					extents:  e.Extents,
+					xattrs:   e.Xattrs,
+				})
+				totalRegFiles++
+			}
+		}
+	}
+
+	// Open parent directory FDs for unix.Openat
+	dirFDs := make(map[string]int, len(neededDirs))
+	for drel := range neededDirs {
+		dpath := opts.Out
+		if drel != "." {
+			dpath = filepath.Join(opts.Out, filepath.FromSlash(drel))
+		}
+		if fd, err := unix.Open(dpath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0); err == nil {
+			dirFDs[drel] = fd
+		}
+	}
+	defer func() {
+		for _, fd := range dirFDs {
+			_ = unix.Close(fd)
+		}
+	}()
+
+	var bytesRestored, chunksRead, deltaReconstructions, cacheHits, cacheMisses, sparseCount atomic.Uint64
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+
+	// Shard by parent directory so each worker owns disjoint directories (zero ext4 i_rwsem contention)
+	dirList := make([][]regFile, 0, len(dirBuckets))
+	for _, files := range dirBuckets {
+		if len(prefetchSet) > 0 {
+			sort.SliceStable(files, func(i, j int) bool {
+				_, pi := prefetchSet[files[i].rel]
+				_, pj := prefetchSet[files[j].rel]
+				return pi && !pj
+			})
+		}
+		dirList = append(dirList, files)
+	}
+	bucketCh := make(chan []regFile, len(dirList))
+	for _, b := range dirList {
+		bucketCh <- b
+	}
+	close(bucketCh)
+
+	sharedDec := newSharedDecryptedPacks()
+	var wg sync.WaitGroup
+	var firstErr error
+	var errOnce sync.Once
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dec := zstdDecPool.Get().(*zstd.Decoder)
+			defer zstdDecPool.Put(dec)
+			pcache := newPackReaderCacheShared(s.Dir, opts.EncryptKey, sharedDec)
+			defer pcache.close()
+			rawBuf := make([]byte, 0, 65536)
+
+			for files := range bucketCh {
+				for _, rf := range files {
+					dst := filepath.Join(opts.Out, filepath.FromSlash(rf.rel))
+					dirFD, hasDirFD := dirFDs[rf.parent]
+
+					// Hyp #1B: Local Read-Only File CAS Cache fast path
+					if opts.FileCache != "" && len(rf.extents) == 0 && !rf.fileHash.IsZero() && (opts.NoXattrs || len(rf.xattrs) == 0) {
+						cached := fileCachePath(opts.FileCache, rf.fileHash)
+						if _, statErr := os.Stat(cached); statErr == nil {
+							var hitOK bool
+							if opts.ReadonlyBase && hasDirFD {
+								if err := unix.Linkat(unix.AT_FDCWD, cached, dirFD, rf.baseName, 0); err == nil {
+									hitOK = true
+								}
+							} else if opts.ReadonlyBase {
+								if err := os.Link(cached, dst); err == nil {
+									hitOK = true
+								}
+							}
+							if !hitOK {
+								sf, err := os.Open(cached)
+								if err == nil {
+									var df *os.File
+									if hasDirFD {
+										fd, oerr := unix.Openat(dirFD, rf.baseName, unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC, rf.mode)
+										if oerr == nil {
+											df = os.NewFile(uintptr(fd), dst)
+										}
+									} else {
+										df, _ = os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(rf.mode))
+									}
+									if df != nil {
+										if err := unix.IoctlFileClone(int(df.Fd()), int(sf.Fd())); err != nil {
+											_, _ = io.Copy(df, sf)
+										}
+										_ = df.Close()
+										if (rf.mode&processUmask) != 0 || (rf.mode&0o7000) != 0 {
+											_ = os.Chmod(dst, os.FileMode(rf.mode))
+										}
+										hitOK = true
+									}
+									_ = sf.Close()
+								}
+							}
+							if hitOK {
+								cacheHits.Add(1)
+								bytesRestored.Add(rf.size)
+								continue
+							}
+						}
+						cacheMisses.Add(1)
+					}
+
+					var fd int
+					var err error
+					if hasDirFD {
+						fd, err = unix.Openat(dirFD, rf.baseName, unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC, rf.mode)
+					} else {
+						fd, err = unix.Open(dst, unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC, rf.mode)
+					}
+					if err != nil {
+						errOnce.Do(func() { firstErr = fmt.Errorf("openat %s: %w", dst, err) })
+						return
+					}
+
+					needFchmod := (rf.mode&processUmask) != 0 || (rf.mode&0o7000) != 0
+
+					if len(rf.extents) > 0 {
+						sparseCount.Add(1)
+						if err := unix.Ftruncate(fd, int64(rf.size)); err != nil {
+							_ = unix.Close(fd)
+							errOnce.Do(func() { firstErr = fmt.Errorf("ftruncate %s: %w", dst, err) })
+							return
+						}
+						var written uint64
+						for _, ext := range rf.extents {
+							off := int64(ext.Offset)
+							for _, dig := range ext.Chunks {
+								raw, rerr := s.readChunkRawInto(idx, dig, dec, pcache, rawBuf, &deltaReconstructions)
+								if rerr != nil {
+									_ = unix.Close(fd)
+									errOnce.Do(func() { firstErr = rerr })
+									return
+								}
+								rawBuf = raw
+								if _, werr := unix.Pwrite(fd, raw, off); werr != nil {
+									_ = unix.Close(fd)
+									errOnce.Do(func() { firstErr = werr })
+									return
+								}
+								off += int64(len(raw))
+								written += uint64(len(raw))
+								chunksRead.Add(1)
+							}
+						}
+						if needFchmod {
+							_ = unix.Fchmod(fd, rf.mode)
+						}
+						_ = unix.Close(fd)
+						if !opts.NoXattrs && len(rf.xattrs) > 0 {
+							_ = WriteUserXattrs(dst, rf.xattrs)
+						}
+						bytesRestored.Add(written)
+						continue
+					}
+
+					var written uint64
+					for _, dig := range rf.chunks {
+						raw, rerr := s.readChunkRawInto(idx, dig, dec, pcache, rawBuf, &deltaReconstructions)
+						if rerr != nil {
+							_ = unix.Close(fd)
+							errOnce.Do(func() { firstErr = rerr })
+							return
+						}
+						rawBuf = raw
+						for rem := raw; len(rem) > 0; {
+							n, werr := unix.Write(fd, rem)
+							if werr != nil {
+								_ = unix.Close(fd)
+								errOnce.Do(func() { firstErr = werr })
+								return
+							}
+							rem = rem[n:]
+						}
+						written += uint64(len(raw))
+						chunksRead.Add(1)
+					}
+					if needFchmod {
+						_ = unix.Fchmod(fd, rf.mode)
+					}
+					_ = unix.Close(fd)
+					if !opts.NoXattrs && len(rf.xattrs) > 0 {
+						_ = WriteUserXattrs(dst, rf.xattrs)
+					}
+					if opts.FileCache != "" && !rf.fileHash.IsZero() {
+						populateFileCache(opts.FileCache, rf.fileHash, dst, rf.mode, opts.FileCacheKeepMode)
+					}
+					bytesRestored.Add(written)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+
+	for _, hl := range hardlinks {
+		dst := filepath.Join(opts.Out, filepath.FromSlash(hl[0]))
+		src := filepath.Join(opts.Out, filepath.FromSlash(hl[1]))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return nil, err
+		}
+		_ = os.Remove(dst)
+		if err := os.Link(src, dst); err != nil {
+			return nil, fmt.Errorf("hardlink %s -> %s: %w", src, dst, err)
+		}
+	}
+
+	elapsed := time.Since(t0)
+	bRest := bytesRestored.Load()
+	metrics.Default.RestoresTotal.Add(1)
+	metrics.Default.RestoreBytesTotal.Add(bRest)
+	metrics.Default.RestoreDurationNS.Add(uint64(elapsed.Nanoseconds()))
+	metrics.Default.CacheHitsTotal.Add(cacheHits.Load())
+	metrics.Default.CacheMissesTotal.Add(cacheMisses.Load())
+
+	return &RestoreReport{
+		Commit:               commit,
+		FilesRestored:        totalRegFiles + uint64(len(hardlinks)),
+		BytesRestored:        bRest,
+		ChunksRead:           chunksRead.Load(),
+		DeltaReconstructions: deltaReconstructions.Load(),
+		FileCacheHits:        cacheHits.Load(),
+		FileCacheMisses:      cacheMisses.Load(),
+		SparseFiles:          sparseCount.Load(),
+		ElapsedMS:            float64(elapsed.Nanoseconds()) / 1e6,
+	}, nil
+}
+
+func (s *LocalCAS) collectCommitChunks(idx *StoreIndex, commit string, live map[Digest]struct{}) error {
+	man, err := s.loadManifest(commit)
+	if err != nil {
+		return err
+	}
+	mark := func(dig Digest) {
+		cur := dig
+		for {
+			if _, seen := live[cur]; seen {
+				break
+			}
+			live[cur] = struct{}{}
+			if loc, ok := idx.Chunks[cur]; ok && !loc.DeltaBase.IsZero() {
+				cur = loc.DeltaBase
+				continue
+			}
+			break
+		}
+	}
+	for _, e := range man.Entries {
+		if e.Type != "F" {
+			continue
+		}
+		for _, dig := range e.Chunks {
+			mark(dig)
+		}
+		for _, ext := range e.Extents {
+			for _, dig := range ext.Chunks {
+				mark(dig)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *LocalCAS) Pin(ref, pinID string) (*PinRecord, error) {
+	return s.PinWithTTL(ref, pinID, 10*time.Minute)
+}
+
+func (s *LocalCAS) PinWithTTL(ref, pinID string, ttl time.Duration) (*PinRecord, error) {
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	lk, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock(lk)
+	if err := s.ensureDirs(); err != nil {
+		return nil, err
+	}
+	idx, err := s.loadIndex()
+	if err != nil {
+		return nil, err
+	}
+	commit, err := s.ResolveRef(ref)
+	if err != nil {
+		return nil, err
+	}
+	live := make(map[Digest]struct{})
+	if err := s.collectCommitChunks(idx, commit, live); err != nil {
+		return nil, err
+	}
+	packSet := make(map[string]struct{})
+	for dig := range live {
+		if loc, ok := idx.Chunks[dig]; ok {
+			packSet[loc.PackID] = struct{}{}
+		}
+	}
+	packs := make([]string, 0, len(packSet))
+	for p := range packSet {
+		packs = append(packs, p)
+	}
+	sort.Strings(packs)
+	rec := &PinRecord{
+		ID:        pinID,
+		Commit:    commit,
+		Packs:     packs,
+		ExpiresAt: time.Now().UTC().Add(ttl),
+	}
+	data, _ := json.Marshal(rec)
+	if err := atomicWrite(filepath.Join(s.Dir, "pins", pinID+".json"), data); err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
+func (s *LocalCAS) RenewPin(pinID string, ttl time.Duration) (*PinRecord, error) {
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	lk, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock(lk)
+	p := filepath.Join(s.Dir, "pins", pinID+".json")
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return nil, fmt.Errorf("pin %q not found: %w", pinID, err)
+	}
+	var rec PinRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return nil, err
+	}
+	rec.ExpiresAt = time.Now().UTC().Add(ttl)
+	out, _ := json.Marshal(&rec)
+	if err := atomicWrite(p, out); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func (s *LocalCAS) Unpin(pinID string) error {
+	lk, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock(lk)
+	p := filepath.Join(s.Dir, "pins", pinID+".json")
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func (s *LocalCAS) Compact(deadThreshold float64) (*CompactReport, error) {
+	return s.CompactWithOptions(deadThreshold, nil)
+}
+
+func (s *LocalCAS) CompactWithOptions(deadThreshold float64, encryptKey []byte) (*CompactReport, error) {
+	t0 := time.Now()
+	lk, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock(lk)
+	if err := s.ensureDirs(); err != nil {
+		return nil, err
+	}
+	idx, err := s.loadIndex()
+	if err != nil {
+		return nil, err
+	}
+
+	liveChunks := make(map[Digest]struct{})
+	pinnedPacks := make(map[string]struct{})
+	var expiredPinsPurged uint64
+	now := time.Now().UTC()
+
+	refEntries, _ := os.ReadDir(filepath.Join(s.Dir, "refs"))
+	for _, de := range refEntries {
+		if de.IsDir() || strings.HasPrefix(de.Name(), ".") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(s.Dir, "refs", de.Name()))
+		if err != nil {
+			continue
+		}
+		commit := strings.TrimSpace(string(b))
+		if commit != "" {
+			if err := s.collectCommitChunks(idx, commit, liveChunks); err != nil {
+				return nil, err
+			}
+		}
+	}
+	pinEntries, _ := os.ReadDir(filepath.Join(s.Dir, "pins"))
+	for _, de := range pinEntries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
+			continue
+		}
+		pinPath := filepath.Join(s.Dir, "pins", de.Name())
+		b, err := os.ReadFile(pinPath)
+		if err != nil {
+			continue
+		}
+		var pin PinRecord
+		if err := json.Unmarshal(b, &pin); err != nil {
+			return nil, err
+		}
+		// Automatically purge expired TTL pins so leaked readers never block reclamation
+		if !pin.ExpiresAt.IsZero() && !pin.ExpiresAt.After(now) {
+			_ = os.Remove(pinPath)
+			expiredPinsPurged++
+			continue
+		}
+		for _, pid := range pin.Packs {
+			pinnedPacks[pid] = struct{}{}
+		}
+		if err := s.collectCommitChunks(idx, pin.Commit, liveChunks); err != nil {
+			return nil, err
+		}
+	}
+
+	packSizes := make(map[string]uint64)
+	packEntries, _ := os.ReadDir(filepath.Join(s.Dir, "packs"))
+	for _, de := range packEntries {
+		name := de.Name()
+		if strings.HasSuffix(name, ".pack") {
+			if info, err := de.Info(); err == nil {
+				packSizes[strings.TrimSuffix(name, ".pack")] = uint64(info.Size())
+			}
+		}
+	}
+	packsBefore := uint64(len(packSizes))
+
+	liveBytesPerPack := make(map[string]uint64)
+	liveChunksPerPack := make(map[string][]Digest)
+	for dig := range liveChunks {
+		if loc, ok := idx.Chunks[dig]; ok {
+			liveBytesPerPack[loc.PackID] += uint64(loc.CompLen)
+			liveChunksPerPack[loc.PackID] = append(liveChunksPerPack[loc.PackID], dig)
+		}
+	}
+
+	var packsRepacked, packsDeleted, packsPinnedSkipped uint64
+	var newPackBuf []byte
+	type repackedEntry struct {
+		dig Digest
+		off uint64
+		loc ChunkLoc
+	}
+	var newPackEntries []repackedEntry
+	var obsoletePacks []struct {
+		pid string
+		sz  uint64
+	}
+
+	pcache := newPackReaderCache(s.Dir, encryptKey)
+	defer pcache.close()
+
+	for pid, totalBytes := range packSizes {
+		liveB := liveBytesPerPack[pid]
+		deadRatio := 1.0
+		if totalBytes > 0 {
+			deadRatio = 1.0 - (float64(liveB) / float64(totalBytes))
+		}
+		if deadRatio <= deadThreshold {
+			continue
+		}
+		if _, pinned := pinnedPacks[pid]; pinned {
+			packsPinnedSkipped++
+			continue
+		}
+		if digs := liveChunksPerPack[pid]; len(digs) > 0 {
+			for _, dig := range digs {
+				loc := idx.Chunks[dig]
+				buf := make([]byte, loc.CompLen)
+				if err := pcache.readAt(pid, buf, loc.Offset); err != nil {
+					return nil, err
+				}
+				off := uint64(len(newPackBuf))
+				newPackBuf = append(newPackBuf, buf...)
+				newPackEntries = append(newPackEntries, repackedEntry{dig: dig, off: off, loc: loc})
+			}
+			packsRepacked++
+		}
+		obsoletePacks = append(obsoletePacks, struct {
+			pid string
+			sz  uint64
+		}{pid: pid, sz: totalBytes})
+	}
+
+	var repackedWritten uint64
+	if len(newPackEntries) > 0 {
+		sum := blake3.Sum256(newPackBuf)
+		newPID := hex.EncodeToString(sum[:16])
+		toWrite := newPackBuf
+		if len(encryptKey) == 32 {
+			encBytes, err := EncryptPack(newPackBuf, encryptKey)
+			if err != nil {
+				return nil, err
+			}
+			toWrite = encBytes
+			metrics.Default.EncryptedPacks.Add(1)
+		}
+		if err := atomicWrite(filepath.Join(s.Dir, "packs", newPID+".pack"), toWrite); err != nil {
+			return nil, err
+		}
+		repackedWritten = uint64(len(toWrite))
+		for _, re := range newPackEntries {
+			re.loc.PackID = newPID
+			re.loc.Offset = re.off
+			idx.Chunks[re.dig] = re.loc
+		}
+	}
+
+	for dig, loc := range idx.Chunks {
+		_, isLive := liveChunks[dig]
+		_, isPinned := pinnedPacks[loc.PackID]
+		if !isLive && !isPinned {
+			delete(idx.Chunks, dig)
+		}
+	}
+	if err := s.saveIndex(idx); err != nil {
+		return nil, err
+	}
+
+	var deletedBytes uint64
+	for _, ob := range obsoletePacks {
+		p := filepath.Join(s.Dir, "packs", ob.pid+".pack")
+		if err := os.Remove(p); err == nil {
+			packsDeleted++
+			deletedBytes += ob.sz
+		}
+	}
+	var bytesReclaimed uint64
+	if deletedBytes > repackedWritten {
+		bytesReclaimed = deletedBytes - repackedWritten
+	}
+
+	var packsAfter uint64
+	afterEntries, _ := os.ReadDir(filepath.Join(s.Dir, "packs"))
+	for _, de := range afterEntries {
+		if strings.HasSuffix(de.Name(), ".pack") {
+			packsAfter++
+		}
+	}
+
+	elapsed := time.Since(t0)
+	metrics.Default.CompactsTotal.Add(1)
+	metrics.Default.ExpiredPinsPurged.Add(expiredPinsPurged)
+	metrics.Default.CompactDurationNS.Add(uint64(elapsed.Nanoseconds()))
+
+	return &CompactReport{
+		PacksBefore:        packsBefore,
+		PacksAfter:         packsAfter,
+		PacksRepacked:      packsRepacked,
+		PacksDeleted:       packsDeleted,
+		PacksPinnedSkipped: packsPinnedSkipped,
+		ExpiredPinsPurged:  expiredPinsPurged,
+		BytesReclaimed:     bytesReclaimed,
+		ElapsedMS:          float64(elapsed.Nanoseconds()) / 1e6,
+	}, nil
+}
+
+// QueuedExporter executes exports asynchronously over immutable frozen snapshots
+// with bounded backpressure and separate queued vs durable acknowledgements.
+type QueuedExporter struct {
+	store *LocalCAS
+	jobs  chan queuedJob
+	wg    sync.WaitGroup
+}
+
+type queuedJob struct {
+	opts ExportOptions
+	done chan QueuedResult
+}
+
+type QueuedResult struct {
+	Report *ExportReport
+	Err    error
+}
+
+func NewQueuedExporter(store *LocalCAS, maxQueue int) *QueuedExporter {
+	if maxQueue < 1 {
+		maxQueue = 4
+	}
+	q := &QueuedExporter{
+		store: store,
+		jobs:  make(chan queuedJob, maxQueue),
+	}
+	q.wg.Add(1)
+	go func() {
+		defer q.wg.Done()
+		for j := range q.jobs {
+			rep, err := q.store.Export(j.opts)
+			j.done <- QueuedResult{Report: rep, Err: err}
+			close(j.done)
+		}
+	}()
+	return q
+}
+
+func (q *QueuedExporter) Enqueue(opts ExportOptions) (<-chan QueuedResult, float64) {
+	t0 := time.Now()
+	done := make(chan QueuedResult, 1)
+	q.jobs <- queuedJob{opts: opts, done: done}
+	return done, float64(time.Since(t0).Nanoseconds()) / 1e6
+}
+
+func (q *QueuedExporter) Close() {
+	close(q.jobs)
+	q.wg.Wait()
+}

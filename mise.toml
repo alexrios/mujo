@@ -1,0 +1,46 @@
+[tools]
+go = "latest"
+
+[tasks.build]
+description = "Build static pure-Go overlaycas binary (CGO_ENABLED=0)"
+run = 'CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/overlaycas ./cmd/overlaycas'
+
+[tasks.test]
+description = "Run all unit and integration tests (pure-Go)"
+run = "CGO_ENABLED=0 go test -v -count=1 ./..."
+
+[tasks.test-race]
+description = "Run tests with Go race detector (uses zig cc fallback when gcc is absent)"
+run = '''
+if command -v gcc >/dev/null 2>&1; then
+  go test -race -count=1 ./...
+elif command -v zig >/dev/null 2>&1; then
+  CC="zig cc" go test -race -count=1 ./...
+else
+  echo "ERROR: race detector requires gcc or zig cc" >&2
+  exit 1
+fi
+'''
+
+[tasks.bench]
+description = "Run microbenchmarks with allocation stats"
+run = "CGO_ENABLED=0 go test -run=^$ -bench=. -benchmem -count=3 ./internal/cas"
+
+[tasks.vet]
+description = "Run go vet static analysis"
+run = "go vet ./..."
+
+[tasks.sqlc]
+description = "Regenerate PostgreSQL pgx/v5 queries with sqlc"
+dir = "internal/pgstore"
+run = '''
+if command -v sqlc >/dev/null 2>&1; then
+  sqlc generate
+else
+  go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 generate
+fi
+'''
+
+[tasks.clean]
+description = "Remove compiled binaries"
+run = "rm -rf bin/"
