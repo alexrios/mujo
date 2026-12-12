@@ -135,3 +135,9 @@ Edit `internal/pgstore/schema.sql` or `internal/pgstore/queries.sql` and run `mi
 | Core Packages | [./internal/README.md](./internal/README.md) | Package contracts for `cas`, `objectcas`, `pgstore`, `overlay`, `manifest`, `metrics` |
 | Design Index | [./docs/designs/SITEMAP.md](./docs/designs/SITEMAP.md) | Registry of architecture and design documents |
 | Architecture | [./docs/designs/mujo-architecture.md](./docs/designs/mujo-architecture.md) | System design, diagrams, alternatives considered, and invariants |
+
+### License
+
+Copyright (c) 2026 Alex Rios.
+
+`mujo` is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE). Noncommercial use is permitted under those terms. Commercial use, commercial redistribution, or commercial derivative works require prior written authorization and a separate commercial license from the author.
