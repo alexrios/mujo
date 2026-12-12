@@ -255,7 +255,7 @@ func (s *LocalCAS) Merge(targetBranch, fromRef, policy string) (*MergeReport, er
 		Parents: []string{oursCommit, theirsCommit},
 		Entries: mergedEntries,
 	}
-	manBytes, err := EncodeManifestOVCM(&man)
+	manBytes, err := EncodeManifestMJCM(&man)
 	if err != nil {
 		return nil, err
 	}

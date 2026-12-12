@@ -11,16 +11,16 @@ import (
 	"strings"
 	"time"
 
-	"overlaycas-go/internal/cas"
-	"overlaycas-go/internal/manifest"
-	"overlaycas-go/internal/metrics"
-	"overlaycas-go/internal/objectcas"
-	"overlaycas-go/internal/overlay"
-	"overlaycas-go/internal/pgstore"
+	"mujo/internal/cas"
+	"mujo/internal/manifest"
+	"mujo/internal/metrics"
+	"mujo/internal/objectcas"
+	"mujo/internal/overlay"
+	"mujo/internal/pgstore"
 )
 
 func usage() {
-	fmt.Fprintf(os.Stderr, `overlaycas (pure-Go, CGO_ENABLED=0): unified OverlayFS/Btrfs + packed CAS CLI
+	fmt.Fprintf(os.Stderr, `mujo (pure-Go, CGO_ENABLED=0): unified OverlayFS/Btrfs + packed CAS CLI
 
 Core CAS subcommands:
   freeze    --upper <dir> --out <frozen_dir>
@@ -123,7 +123,7 @@ func main() {
 		fileCache := fs.String("file-cache", "", "optional local immutable file CAS cache dir")
 		fileCacheKeepMode := fs.Bool("file-cache-keep-mode", false, "preserve file mode in --file-cache instead of 0444")
 		noXattrs := fs.Bool("no-xattrs", false, "skip user.* xattr capture for pure source repos")
-		encKeyHex := fs.String("encrypt-key-hex", "", "optional 64-hex AES-256-GCM key (or OVERLAYCAS_ENCRYPT_KEY)")
+		encKeyHex := fs.String("encrypt-key-hex", "", "optional 64-hex AES-256-GCM key (or MUJO_ENCRYPT_KEY)")
 		metricsOut := fs.String("metrics-out", "", "optional Prometheus text metrics output path")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *branch == "" {
@@ -161,7 +161,7 @@ func main() {
 		fileCacheKeepMode := fs.Bool("file-cache-keep-mode", false, "preserve file mode in --file-cache instead of 0444")
 		readonlyBase := fs.Bool("readonly-base", false, "use O(1) hardlink from --file-cache for immutable OverlayFS lowerdirs")
 		noXattrs := fs.Bool("no-xattrs", false, "skip user.* xattr restore")
-		encKeyHex := fs.String("encrypt-key-hex", "", "optional 64-hex AES-256-GCM key (or OVERLAYCAS_ENCRYPT_KEY)")
+		encKeyHex := fs.String("encrypt-key-hex", "", "optional 64-hex AES-256-GCM key (or MUJO_ENCRYPT_KEY)")
 		metricsOut := fs.String("metrics-out", "", "optional Prometheus text metrics output path")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *ref == "" || *out == "" {

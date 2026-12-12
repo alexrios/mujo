@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"overlaycas-go/internal/cas"
-	"overlaycas-go/internal/metrics"
-	"overlaycas-go/internal/overlay"
+	"mujo/internal/cas"
+	"mujo/internal/metrics"
+	"mujo/internal/overlay"
 )
 
 func TestTreeFidelityHardlinksWhiteoutsOpaque(t *testing.T) {
@@ -459,7 +459,7 @@ func TestFastCDCFrontInsertDedupOver95Pct(t *testing.T) {
 	}
 }
 
-func TestOVCMBinaryManifestAndNoXattrsAndKeepMode(t *testing.T) {
+func TestMJCMBinaryManifestAndNoXattrsAndKeepMode(t *testing.T) {
 	td := t.TempDir()
 	store := cas.NewLocalCAS(filepath.Join(td, "store"))
 	cacheDir := filepath.Join(td, "fcache")
@@ -476,13 +476,13 @@ func TestOVCMBinaryManifestAndNoXattrsAndKeepMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("export: %v", err)
 	}
-	// Verify on-disk manifest starts with OVCM\x01 magic
+	// Verify on-disk manifest starts with MJCM\x01 magic
 	manRaw, err := os.ReadFile(filepath.Join(store.Dir, "manifests", rep.Commit+".json"))
 	if err != nil {
 		t.Fatalf("read manifest: %v", err)
 	}
-	if !bytes.HasPrefix(manRaw, []byte{'O', 'V', 'C', 'M', 1}) {
-		t.Fatalf("expected OVCM\\x01 binary manifest header, got %q", manRaw[:min(8, len(manRaw))])
+	if !bytes.HasPrefix(manRaw, []byte{'M', 'J', 'C', 'M', 1}) {
+		t.Fatalf("expected MJCM\\x01 binary manifest header, got %q", manRaw[:min(8, len(manRaw))])
 	}
 	// Verify legacy JSON decode still works
 	leg, err := cas.DecodeManifest([]byte(`{"parent":"p0","entries":{"a.txt":{"t":"F","mode":420,"size":3}}}`))
@@ -575,7 +575,7 @@ func TestAES256GCMPackEncryptionWrongKeyAndTamper(t *testing.T) {
 		t.Fatalf("encrypted export: %v", err)
 	}
 
-	// Verify pack on disk starts with OVCE\x01 magic and does NOT contain plaintext
+	// Verify pack on disk starts with MJCE\x01 magic and does NOT contain plaintext
 	packs, _ := os.ReadDir(filepath.Join(store.Dir, "packs"))
 	if len(packs) == 0 {
 		t.Fatalf("expected encrypted packfile")
@@ -583,7 +583,7 @@ func TestAES256GCMPackEncryptionWrongKeyAndTamper(t *testing.T) {
 	packPath := filepath.Join(store.Dir, "packs", packs[0].Name())
 	packBytes, _ := os.ReadFile(packPath)
 	if !cas.IsEncryptedPack(packBytes) {
-		t.Fatalf("expected OVCE\\x01 encrypted pack header")
+		t.Fatalf("expected MJCE\\x01 encrypted pack header")
 	}
 	if bytes.Contains(packBytes, []byte("secret-agent-source-code")) {
 		t.Fatalf("plaintext leaked in encrypted packfile")
@@ -617,7 +617,7 @@ func TestAES256GCMPackEncryptionWrongKeyAndTamper(t *testing.T) {
 
 	// Verify Prometheus metrics exposition contains expected counters
 	prom := metrics.Default.RenderPrometheus()
-	for _, want := range []string{"overlaycas_exports_total", "overlaycas_encrypted_packs_total", "overlaycas_restores_total"} {
+	for _, want := range []string{"mujo_exports_total", "mujo_encrypted_packs_total", "mujo_restores_total"} {
 		if !strings.Contains(prom, want) {
 			t.Fatalf("prometheus output missing %s", want)
 		}

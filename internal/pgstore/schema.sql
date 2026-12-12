@@ -1,4 +1,4 @@
--- OverlayCAS v4 PostgreSQL metadata schema (pgx/v5 + sqlc)
+-- mujo PostgreSQL metadata schema (pgx/v5 + sqlc)
 
 CREATE TABLE IF NOT EXISTS branches (
     name TEXT PRIMARY KEY,

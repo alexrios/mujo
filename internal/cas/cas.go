@@ -21,8 +21,8 @@ import (
 	"github.com/zeebo/blake3"
 	"golang.org/x/sys/unix"
 
-	"overlaycas-go/internal/metrics"
-	"overlaycas-go/internal/overlay"
+	"mujo/internal/metrics"
+	"mujo/internal/overlay"
 )
 
 const PackTargetBytes = 4 * 1024 * 1024
@@ -257,7 +257,7 @@ func (s *LocalCAS) loadIndex() (*StoreIndex, error) {
 }
 
 func (s *LocalCAS) saveIndex(idx *StoreIndex) error {
-	data, err := EncodeIndexOVCI(idx)
+	data, err := EncodeIndexMJCI(idx)
 	if err != nil {
 		return err
 	}
@@ -1156,7 +1156,7 @@ func (s *LocalCAS) Export(opts ExportOptions) (*ExportReport, error) {
 		parents = []string{parentCommit}
 	}
 	man := CommitManifest{Parent: parentCommit, Parents: parents, Entries: entries}
-	manBytes, err := EncodeManifestOVCM(&man)
+	manBytes, err := EncodeManifestMJCM(&man)
 	if err != nil {
 		return nil, err
 	}

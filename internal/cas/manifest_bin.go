@@ -12,8 +12,8 @@ import (
 )
 
 var (
-	ovcmMagic = []byte{'O', 'V', 'C', 'M', 1}
-	ovciMagic = []byte{'O', 'V', 'C', 'I', 1}
+	mjcmMagic = []byte{'M', 'J', 'C', 'M', 1}
+	mjciMagic = []byte{'M', 'J', 'C', 'I', 1}
 )
 
 func putVarint(w *bytes.Buffer, v uint64) {
@@ -93,8 +93,8 @@ func (r *binReader) digest32() (Digest, error) {
 	return ParseDigest(string(raw))
 }
 
-// EncodeManifestOVCM encodes CommitManifest in compact binary OVCM v1 + Zstd format.
-func EncodeManifestOVCM(m *CommitManifest) ([]byte, error) {
+// EncodeManifestMJCM encodes CommitManifest in compact binary MJCM v1 + Zstd format.
+func EncodeManifestMJCM(m *CommitManifest) ([]byte, error) {
 	var raw bytes.Buffer
 	raw.Grow(len(m.Entries)*96 + 64)
 
@@ -159,15 +159,15 @@ func EncodeManifestOVCM(m *CommitManifest) ([]byte, error) {
 
 	enc := zstdEncPool.Get().(*zstd.Encoder)
 	defer zstdEncPool.Put(enc)
-	out := make([]byte, len(ovcmMagic), len(ovcmMagic)+raw.Len()/3+64)
-	copy(out, ovcmMagic)
+	out := make([]byte, len(mjcmMagic), len(mjcmMagic)+raw.Len()/3+64)
+	copy(out, mjcmMagic)
 	out = enc.EncodeAll(raw.Bytes(), out)
 	return out, nil
 }
 
-// DecodeManifest transparently decodes OVCM v1 binary manifests or legacy JSON manifests.
+// DecodeManifest transparently decodes MJCM v1 binary manifests or legacy JSON manifests.
 func DecodeManifest(data []byte) (*CommitManifest, error) {
-	if !bytes.HasPrefix(data, ovcmMagic) {
+	if !bytes.HasPrefix(data, mjcmMagic) {
 		var m CommitManifest
 		if err := json.Unmarshal(data, &m); err != nil {
 			return nil, err
@@ -179,10 +179,10 @@ func DecodeManifest(data []byte) (*CommitManifest, error) {
 	}
 
 	dec := zstdDecPool.Get().(*zstd.Decoder)
-	raw, err := dec.DecodeAll(data[len(ovcmMagic):], nil)
+	raw, err := dec.DecodeAll(data[len(mjcmMagic):], nil)
 	zstdDecPool.Put(dec)
 	if err != nil {
-		return nil, fmt.Errorf("ovcm zstd decode: %w", err)
+		return nil, fmt.Errorf("mjcm zstd decode: %w", err)
 	}
 
 	r := &binReader{b: raw}
@@ -323,8 +323,8 @@ func DecodeManifest(data []byte) (*CommitManifest, error) {
 	return &CommitManifest{Parent: parent, Parents: parents, Entries: entries}, nil
 }
 
-// EncodeIndexOVCI encodes StoreIndex in compact binary OVCI v1 + Zstd format.
-func EncodeIndexOVCI(idx *StoreIndex) ([]byte, error) {
+// EncodeIndexMJCI encodes StoreIndex in compact binary MJCI v1 + Zstd format.
+func EncodeIndexMJCI(idx *StoreIndex) ([]byte, error) {
 	var raw bytes.Buffer
 	raw.Grow(len(idx.Chunks)*72 + 16)
 	putVarint(&raw, uint64(len(idx.Chunks)))
@@ -344,15 +344,15 @@ func EncodeIndexOVCI(idx *StoreIndex) ([]byte, error) {
 	}
 	enc := zstdEncPool.Get().(*zstd.Encoder)
 	defer zstdEncPool.Put(enc)
-	out := make([]byte, len(ovciMagic), len(ovciMagic)+raw.Len()/2+64)
-	copy(out, ovciMagic)
+	out := make([]byte, len(mjciMagic), len(mjciMagic)+raw.Len()/2+64)
+	copy(out, mjciMagic)
 	out = enc.EncodeAll(raw.Bytes(), out)
 	return out, nil
 }
 
-// DecodeIndex transparently decodes OVCI v1 binary index or legacy JSON index.
+// DecodeIndex transparently decodes MJCI v1 binary index or legacy JSON index.
 func DecodeIndex(data []byte) (*StoreIndex, error) {
-	if !bytes.HasPrefix(data, ovciMagic) {
+	if !bytes.HasPrefix(data, mjciMagic) {
 		var idx StoreIndex
 		if err := json.Unmarshal(data, &idx); err != nil {
 			return nil, err
@@ -363,10 +363,10 @@ func DecodeIndex(data []byte) (*StoreIndex, error) {
 		return &idx, nil
 	}
 	dec := zstdDecPool.Get().(*zstd.Decoder)
-	raw, err := dec.DecodeAll(data[len(ovciMagic):], nil)
+	raw, err := dec.DecodeAll(data[len(mjciMagic):], nil)
 	zstdDecPool.Put(dec)
 	if err != nil {
-		return nil, fmt.Errorf("ovci zstd decode: %w", err)
+		return nil, fmt.Errorf("mjci zstd decode: %w", err)
 	}
 	r := &binReader{b: raw}
 	n, err := r.uvarint()

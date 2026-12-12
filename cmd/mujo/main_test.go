@@ -14,7 +14,7 @@ func TestCLILifecycle(t *testing.T) {
 	}
 
 	td := t.TempDir()
-	bin := filepath.Join(td, "overlaycas")
+	bin := filepath.Join(td, "mujo")
 	build := exec.Command("go", "build", "-o", bin, ".")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := build.CombinedOutput(); err != nil {

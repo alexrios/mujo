@@ -20,11 +20,11 @@ import (
 )
 
 const (
-	WhiteoutsFile  = ".overlaycas_whiteouts.json"
-	OpaqueDirsFile = ".overlaycas_opaque.json"
+	WhiteoutsFile  = ".mujo_whiteouts.json"
+	OpaqueDirsFile = ".mujo_opaque.json"
 )
 
-// FreezeReport matches overlaycas-rs JSON output fields.
+// FreezeReport matches mujo-compat JSON output fields.
 type FreezeReport struct {
 	FilesCopied    uint64  `json:"files_copied"`
 	FilesReflinked uint64  `json:"files_reflinked"`

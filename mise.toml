@@ -2,8 +2,8 @@
 go = "latest"
 
 [tasks.build]
-description = "Build static pure-Go overlaycas binary (CGO_ENABLED=0)"
-run = 'CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/overlaycas ./cmd/overlaycas'
+description = "Build static pure-Go mujo binary (CGO_ENABLED=0)"
+run = 'CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/mujo ./cmd/mujo'
 
 [tasks.test]
 description = "Run all unit and integration tests (pure-Go)"

@@ -17,7 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"overlaycas-go/internal/cas"
+	"mujo/internal/cas"
 )
 
 // S3Client is a zero-dependency pure-Go S3-compatible HTTP client with AWS SigV4.

@@ -5,9 +5,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"overlaycas-go/internal/cas"
-	"overlaycas-go/internal/manifest"
-	"overlaycas-go/internal/objectcas"
+	"mujo/internal/cas"
+	"mujo/internal/manifest"
+	"mujo/internal/objectcas"
 )
 
 func TestObjectCASPushPullOverLocalHTTPServer(t *testing.T) {

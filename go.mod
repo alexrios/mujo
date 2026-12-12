@@ -1,4 +1,4 @@
-module overlaycas-go
+module mujo
 
 go 1.27.5
 

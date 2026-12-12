@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"overlaycas-go/internal/pgstore"
+	"mujo/internal/pgstore"
 )
 
 type mockRow struct {
