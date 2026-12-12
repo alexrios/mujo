@@ -29,6 +29,12 @@ Install the static Linux binary (`amd64` or `arm64`) and the bundled agent skill
 curl -fsSL https://raw.githubusercontent.com/alexrios/mujo/main/install.sh | sh -s -- --with-skill
 ```
 
+Or via Homebrew on Linux:
+
+```bash
+brew install --cask alexrios/tap/mujo
+```
+
 Or build from source:
 
 ```bash
