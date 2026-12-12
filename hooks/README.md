@@ -3,6 +3,7 @@
 Lifecycle hooks handle the mechanical part of workspace isolation deterministically:
 
 - **`SessionStart` / `SubagentStart` (`session_start.sh`)**: initializes the per-repository CAS store once under `$HOME/.cache/mujo-hooks` (override with `MUJO_HOOK_ROOT`) and forks a throwaway `mujo` workspace for the session or subagent.
+- **`PreToolUse` (`pre_tool_use_guard.sh`)**: deterministically denies direct `edit_file`/`write_file` mutations targeting the original base repository while a `mujo` workspace is active, pointing the agent to the equivalent path inside `<ws>/merged`.
 - **`Stop` / `SubagentStop` (`session_stop.sh`)**: automatically unmounts and removes the workspace via `mujo discard` when the session or subagent finishes, preventing leaked `fuse-overlayfs` mounts. Set `MUJO_AUTO_COMMIT=1` to freeze and commit before discarding.
 
 Use hooks for guaranteed isolation and cleanup, and pair them with [skills/mujo/SKILL.md](../skills/mujo/SKILL.md) when the agent needs to decide between competing hypotheses, run 3-way merges, or hand off checkpoints across hosts.
@@ -13,8 +14,8 @@ Copy `hooks/` into your workspace `.agents/` directory (or merge `hooks.json` in
 
 ```bash
 mkdir -p .agents
-cp hooks/hooks.json hooks/session_start.sh hooks/session_stop.sh .agents/
-chmod +x .agents/session_start.sh .agents/session_stop.sh
+cp hooks/hooks.json hooks/session_start.sh hooks/pre_tool_use_guard.sh hooks/session_stop.sh .agents/
+chmod +x .agents/session_start.sh .agents/pre_tool_use_guard.sh .agents/session_stop.sh
 ```
 
 ### Claude Code
