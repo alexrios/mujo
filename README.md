@@ -49,44 +49,44 @@ Then try a first prompt with your agent (local mode):
 
 Or in shared mode (across workers or hosts using S3 and PostgreSQL):
 
-> Use the mujo skill in shared mode with `$S3_URL` and `$PG_DSN` to fork competing hypotheses in parallel, discard failing workspaces, push the winning checkpoint with `s3-push`, and restore it on a fresh worker with `s3-pull` using `--pack-cache` and `--file-cache --readonly-base` to re-run verification.
+> Use the mujo skill in shared mode (`$S3_URL` and `$PG_DSN`) to test competing hypotheses in parallel, discard failing attempts, push the winning workspace checkpoint without creating WIP git commits, and restore it on a clean worker to run the full verification suite.
 
 #### Local Workspace Lifecycle
 
 ```bash
 # Import a base tree and fork an isolated workspace (optional shared deps layer)
-./bin/mujo init --store ./store --src ./repo --branch main
-./bin/mujo fork --store ./store --branch agent1 --ws ./ws1 --from main --deps ./shared-deps
+mujo init --store ./store --src ./repo --branch main
+mujo fork --store ./store --branch agent1 --ws ./ws1 --from main --deps ./shared-deps
 
 # Execute commands inside the isolated workspace
-./bin/mujo exec --ws ./ws1 -- sh -c "go test ./..."
+mujo exec --ws ./ws1 -- sh -c "go test ./..."
 
-# Discard a failed attempt (zero CAS I/O) OR commit a winning generation
-./bin/mujo discard --ws ./ws1
-./bin/mujo commit  --store ./store --branch agent1 --ws ./ws1 --queued --deltas
+# If the attempt passed: commit the frozen generation, merge, restore, and verify
+mujo commit  --store ./store --branch agent1 --ws ./ws1 --queued --deltas
+mujo merge   --store ./store --branch main --from agent1 --policy fail
+mujo restore --store ./store --ref main --out ./restored
+mujo verify  --a ./ws1/merged --b ./restored
 
-# 3-way auto-merge disjoint branches (fail | ours | theirs) and restore
-./bin/mujo merge   --store ./store --branch main --from agent1 --policy fail
-./bin/mujo restore --store ./store --ref main --out ./restored --file-cache ./fcache --readonly-base
-./bin/mujo verify  --a ./ws1/merged --b ./restored
+# Tear down the throwaway workspace (or discard directly without committing on failure)
+mujo discard --ws ./ws1
 ```
 
 #### Shared Distributed Sync (S3 + PostgreSQL)
 
 Use shared mode when agents run across ephemeral cloud workers or separate hosts:
 
-- **Cross-host handoff**: publish a checkpoint, discard the original machine, and restore the exact tree on a fresh worker.
-- **Incremental pack sync**: upload only new 4 MiB packfiles instead of a monolithic database, cutting warm WAN restores by **3.6×** and network transfer by **99.4%** with `--pack-cache` and `--file-cache`.
+- **Cross-host handoff**: publish a checkpoint, discard the original machine, and restore the exact tree on a fresh worker without creating WIP git commits.
+- **Incremental pack sync**: upload only new 4 MiB packfiles instead of a monolithic database, using local `--pack-cache` and `--file-cache` on warm hosts to skip redundant downloads and disk writes.
 - **Fleet safety**: coordinate concurrent publishers via PostgreSQL atomic branch-head CAS (`UpdateBranchHeadCAS`) and protect active remote readers from compaction with TTL `reader_pins`.
 
 ```bash
 export PG_DSN="postgres://user:pass@127.0.0.1:5432/mujo"
 export S3_URL="http://127.0.0.1:9000"
 
-./bin/mujo s3-push --store ./store --branch main --endpoint "$S3_URL" \
+mujo s3-push --store ./store --branch main --endpoint "$S3_URL" \
   --bucket mujo-packs --pack-cache ./pcache --upload-workers 4 --pg-dsn "$PG_DSN"
 
-./bin/mujo s3-pull --store ./store --branch main --endpoint "$S3_URL" \
+mujo s3-pull --store ./store --branch main --endpoint "$S3_URL" \
   --bucket mujo-packs --pack-cache ./pcache --out ./restored \
   --file-cache ./fcache --readonly-base --pg-dsn "$PG_DSN"
 ```
@@ -95,16 +95,16 @@ export S3_URL="http://127.0.0.1:9000"
 
 ```bash
 # Lease-based reader pins (expired leases are auto-purged by compact)
-./bin/mujo pin       --store ./store --ref main --id reader1 --ttl 10m --pg-dsn "$PG_DSN"
-./bin/mujo renew-pin --store ./store --id reader1 --ttl 10m --pg-dsn "$PG_DSN"
-./bin/mujo compact   --store ./store --dead-threshold 0.5 --pg-dsn "$PG_DSN"
-./bin/mujo unpin     --store ./store --id reader1 --pg-dsn "$PG_DSN"
+mujo pin       --store ./store --ref main --id reader1 --ttl 10m --pg-dsn "$PG_DSN"
+mujo renew-pin --store ./store --id reader1 --ttl 10m --pg-dsn "$PG_DSN"
+mujo compact   --store ./store --dead-threshold 0.5 --pg-dsn "$PG_DSN"
+mujo unpin     --store ./store --id reader1 --pg-dsn "$PG_DSN"
 
 # Optional AES-256-GCM pack encryption + OpenTelemetry OTLP/HTTP metrics (to otelcol)
 export MUJO_ENCRYPT_KEY="<64-hex-chars>"
 export OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:4318"
-./bin/mujo export  --store ./store --branch main --base ./repo
-./bin/mujo restore --store ./store --ref main --out ./restored
+mujo export  --store ./store --branch main --base ./repo
+mujo restore --store ./store --ref main --out ./restored
 ```
 
 When `OTEL_EXPORTER_OTLP_ENDPOINT` is unset, `mujo` uses the OpenTelemetry no-op meter provider with zero runtime overhead.
@@ -117,8 +117,8 @@ When `OTEL_EXPORTER_OTLP_ENDPOINT` is unset, `mujo` uses the OpenTelemetry no-op
   - Optional (observability): an OpenTelemetry Collector (`otelcol`) reachable via `OTEL_EXPORTER_OTLP_ENDPOINT`.
 - **Build & Development**:
   - Go 1.27+ and `mise`. Both `mise run build` and `mise run test` are 100% pure Go (`CGO_ENABLED=0`) and require no C compiler.
-  - `sqlc` v1.31.1 (invoked automatically via `mise run sqlc` / `go run` when editing SQL queries).
-  - Optional: `gcc` or `zig` is ONLY needed if running `mise run test-race` (`go test -race`), because Go's race detector requires CGO.
+  - Optional: `sqlc` v1.31.1 (invoked automatically via `mise run sqlc` when editing SQL queries).
+  - Optional: `gcc` or `zig` is only needed if running `mise run test-race` (`go test -race`), because Go's race detector requires CGO.
 
 ### Developers and Maintainers
 
@@ -136,7 +136,9 @@ mujo/
 │   ├── overlay/         # Freeze (FICLONE + fallback), FuseOverlay, PersistentKernelOverlay, BtrfsSubvol
 │   ├── manifest/        # Deterministic SHA-256 tree manifest hashing & verification
 │   └── metrics/         # OpenTelemetry SDK instruments (mujo.*) & OTLP/HTTP export to otelcol
-└── mise.toml            # Task runner (no Makefile, no CI lock-in)
+├── skills/mujo/         # Portable agent skill (SKILL.md)
+├── install.sh           # Rootless Linux shell installer
+└── mise.toml            # Task runner
 ```
 
 #### Tasks (`mise`)
