@@ -135,6 +135,7 @@ Edit `internal/pgstore/schema.sql` or `internal/pgstore/queries.sql` and run `mi
 | Core Packages | [./internal/README.md](./internal/README.md) | Package contracts for `cas`, `objectcas`, `pgstore`, `overlay`, `manifest`, `metrics` |
 | Design Index | [./docs/designs/SITEMAP.md](./docs/designs/SITEMAP.md) | Registry of architecture and design documents |
 | Architecture | [./docs/designs/mujo-architecture.md](./docs/designs/mujo-architecture.md) | System design, diagrams, alternatives considered, and invariants |
+| Agent Skill | [./skills/mujo/SKILL.md](./skills/mujo/SKILL.md) | Portable agent skill for parallel workspaces, 3-way merge, and checkpoints |
 
 ### License
 

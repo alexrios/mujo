@@ -1499,6 +1499,9 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 					}
 					if opts.FileCache != "" && !rf.fileHash.IsZero() {
 						populateFileCache(opts.FileCache, rf.fileHash, dst, rf.mode, opts.FileCacheKeepMode)
+						if opts.ReadonlyBase && !opts.FileCacheKeepMode {
+							_ = os.Chmod(dst, 0o444)
+						}
 					}
 					bytesRestored.Add(written)
 				}
