@@ -52,6 +52,10 @@ Systems that place a FUSE daemon and database directly on the filesystem hot pat
 
 ## Technical Plan (Architecture)
 
+![mujo Decoupled Execution and Persistence Architecture](../diagrams/mujo-architecture.png)
+
+*Editable source: [mujo-architecture.excalidraw](../diagrams/mujo-architecture.excalidraw) ([SVG](../diagrams/mujo-architecture.svg)).*
+
 `mujo` is structured into six internal packages behind a single CLI entrypoint (`cmd/mujo`):
 
 ```mermaid

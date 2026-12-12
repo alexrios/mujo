@@ -15,6 +15,10 @@ Coupling a FUSE filesystem and database into the execution hot path taxes every 
 - **Execution**: runs directly on `fuse-overlayfs`, kernel `overlayfs`, or Btrfs snapshots with optional shared read-only dependency layers (`--deps`). Discarding a failed attempt is `umount + rm -rf` with zero CAS or database I/O.
 - **Persistence**: freezes the private `upperdir` into an immutable generation (via `FICLONE` reflink or parallel copy), chunks changes with Gear-hash FastCDC + BLAKE3, applies bounded XOR deltas (max depth 4) + Zstd + optional AES-256-GCM, and writes 4 MiB packfiles with atomic branch-head CAS updates.
 
+![mujo Decoupled Architecture](./docs/diagrams/mujo-architecture.png)
+
+*Editable source: [mujo-architecture.excalidraw](./docs/diagrams/mujo-architecture.excalidraw) ([SVG](./docs/diagrams/mujo-architecture.svg)).*
+
 ## 3. Usage Guide
 
 ### Local Workspace Lifecycle
@@ -80,6 +84,10 @@ export MUJO_ENCRYPT_KEY="<64-hex-chars>"
 ## 5. Developer & Maintainer Guide
 
 ### Package Layout
+
+![mujo Package and Component Architecture](./docs/diagrams/mujo-components.png)
+
+*Editable source: [mujo-components.excalidraw](./docs/diagrams/mujo-components.excalidraw) ([SVG](./docs/diagrams/mujo-components.svg)).*
 
 ```text
 mujo/
