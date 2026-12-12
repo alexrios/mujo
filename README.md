@@ -31,9 +31,15 @@ Measured on Linux (`ext4`, 2,905 paired runs against stock LayerFS 2.0.0 and ful
 
 ### Usage
 
-#### Agent Skill Setup
+#### Install & Agent Skill Setup
 
-Build `mujo` and install the bundled skill so your coding agent or subagents can use it out of the box (compatible with Antigravity, Claude Code, Codex, and other `SKILL.md` harnesses):
+Install the static Linux binary (`amd64` or `arm64`) and the bundled agent skill (`~/.agents/skills/mujo/SKILL.md`, compatible with Antigravity, Claude Code, Codex, and other `SKILL.md` harnesses):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/alexrios/mujo/main/install.sh | sh -s -- --with-skill
+```
+
+Or build from source:
 
 ```bash
 mise run build
