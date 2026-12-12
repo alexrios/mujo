@@ -1,0 +1,18 @@
+{
+  "mujo-ephemeral-workspace": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./session_start.sh",
+        "timeout": 30
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./session_stop.sh",
+        "timeout": 30
+      }
+    ]
+  }
+}

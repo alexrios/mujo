@@ -1,0 +1,50 @@
+# mujo Lifecycle Hooks
+
+Lifecycle hooks handle the mechanical part of workspace isolation deterministically:
+
+- **`SessionStart` / `SubagentStart` (`session_start.sh`)**: initializes the per-repository CAS store once under `$HOME/.cache/mujo-hooks` (override with `MUJO_HOOK_ROOT`) and forks a throwaway `mujo` workspace for the session or subagent.
+- **`Stop` / `SubagentStop` (`session_stop.sh`)**: automatically unmounts and removes the workspace via `mujo discard` when the session or subagent finishes, preventing leaked `fuse-overlayfs` mounts. Set `MUJO_AUTO_COMMIT=1` to freeze and commit before discarding.
+
+Use hooks for guaranteed isolation and cleanup, and pair them with [skills/mujo/SKILL.md](../skills/mujo/SKILL.md) when the agent needs to decide between competing hypotheses, run 3-way merges, or hand off checkpoints across hosts.
+
+### Antigravity
+
+Copy `hooks/` into your workspace `.agents/` directory (or merge `hooks.json` into `~/.gemini/config/hooks.json`):
+
+```bash
+mkdir -p .agents
+cp hooks/hooks.json hooks/session_start.sh hooks/session_stop.sh .agents/
+chmod +x .agents/session_start.sh .agents/session_stop.sh
+```
+
+### Claude Code
+
+Wire the same scripts into `SubagentStart` and `SubagentStop` in `.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "SubagentStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "/path/to/mujo/hooks/session_start.sh" }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "/path/to/mujo/hooks/session_stop.sh" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+### Environment Variables
+
+- `MUJO_HOOK_ROOT`: base directory on an `ext4` or Btrfs filesystem for hook stores and workspaces (default: `$HOME/.cache/mujo-hooks`).
+- `MUJO_DEPS_DIR`: optional read-only shared dependency layer passed to `mujo fork --deps`.
+- `MUJO_AUTO_COMMIT`: set to `1` to run `mujo commit --queued --deltas` before `mujo discard` on stop.
+- `MUJO_BIN`: explicit path to the `mujo` binary if not on `PATH`.

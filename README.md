@@ -49,9 +49,18 @@ Local parallel experiments:
 
 > Test two or three competing ways to speed up our slowest endpoint in parallel and keep only the fastest one that passes all tests.
 
-Cross-machine handoff (when `S3_URL` and `PG_DSN` are configured in your environment):
+Cross-machine execution (when `S3_URL` and `PG_DSN` are configured alongside a remote runner such as SSH, Tailscale, or cloud workers):
 
-> Finish this refactor and save a checkpoint of the workspace so I can pick it up on my build box without making WIP commits to git.
+> Run the fast refactor on `local`, then dispatch the heavy benchmark and integration suite to our `build-server` (or parallel `remote-cloud` workers) and bring back only the verified result without making WIP commits to git.
+
+#### Automatic Isolation Hooks
+
+Use the bundled lifecycle hooks in [hooks/](hooks/README.md) when you want every session or subagent to get an isolated throwaway workspace automatically (zero tokens, zero prompt, guaranteed cleanup on exit):
+
+- `SessionStart` / `SubagentStart` runs `hooks/session_start.sh` to fork a throwaway `mujo` workspace.
+- `Stop` / `SubagentStop` runs `hooks/session_stop.sh` to discard it cleanly (or commit first when `MUJO_AUTO_COMMIT=1`).
+
+Keep the skill enabled for deliberate branching, 3-way merges, and cross-host handoffs.
 
 #### Local Workspace Lifecycle
 
@@ -138,6 +147,7 @@ mujo/
 │   ├── overlay/         # Freeze (FICLONE + fallback), FuseOverlay, PersistentKernelOverlay, BtrfsSubvol
 │   ├── manifest/        # Deterministic SHA-256 tree manifest hashing & verification
 │   └── metrics/         # OpenTelemetry SDK instruments (mujo.*) & OTLP/HTTP export to otelcol
+├── hooks/               # SessionStart/Stop & SubagentStart/Stop auto-isolation hooks
 ├── skills/mujo/         # Portable agent skill (SKILL.md)
 ├── install.sh           # Rootless Linux shell installer
 └── mise.toml            # Task runner
@@ -176,6 +186,7 @@ Edit `internal/pgstore/schema.sql` or `internal/pgstore/queries.sql` and run `mi
 | Design Index | [./docs/designs/SITEMAP.md](./docs/designs/SITEMAP.md) | Registry of architecture and design documents |
 | Architecture | [./docs/designs/mujo-architecture.md](./docs/designs/mujo-architecture.md) | System design, diagrams, alternatives considered, and invariants |
 | Agent Skill | [./skills/mujo/SKILL.md](./skills/mujo/SKILL.md) | Portable agent skill for parallel workspaces, 3-way merge, and checkpoints |
+| Lifecycle Hooks | [./hooks/README.md](./hooks/README.md) | Automatic throwaway workspace fork and cleanup hooks |
 
 ### License
 
