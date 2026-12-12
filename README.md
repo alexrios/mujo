@@ -19,6 +19,16 @@ Coupling a FUSE filesystem and database into the execution hot path taxes every 
 
 ![mujo Decoupled Architecture](docs/diagrams/mujo-architecture.png)
 
+Measured on Linux (`ext4`, 2,905 paired runs against stock LayerFS 2.0.0 and full copies):
+
+| Workload | Baseline | `mujo` | Gain |
+|---|---|---|---|
+| Fork & discard (256 MiB, 10 parallel workers) | `529 ms` (FUSE+SQLite) / `968 ms` (copy) | `66 ms` | **8.0×** / **14.7× faster** |
+| Dev loop (Go + Python with `--deps`) | `6.15 s` | `1.16 s` | **5.3× faster** |
+| 100 MiB atomic rename save (commit + restore) | `1,202 ms` | `384 ms` | **3.1× faster** |
+| 10,000-file commit + restore + verify | `782 ms` | `389 ms` | **2.0× faster** (`1.5×` at 100k files) |
+| Remote S3 restore (20 MiB, 10 ms WAN RTT) | `184 ms` (cold) | `51 ms` (warm pack + file cache) | **3.6× faster**, **99.4% less transfer** |
+
 ### Usage
 
 #### Agent Skill Setup
@@ -60,6 +70,12 @@ Or in shared mode (across workers or hosts using S3 and PostgreSQL):
 ```
 
 #### Shared Distributed Sync (S3 + PostgreSQL)
+
+Use shared mode when agents run across ephemeral cloud workers or separate hosts:
+
+- **Cross-host handoff**: publish a checkpoint, discard the original machine, and restore the exact tree on a fresh worker.
+- **Incremental pack sync**: upload only new 4 MiB packfiles instead of a monolithic database, cutting warm WAN restores by **3.6×** and network transfer by **99.4%** with `--pack-cache` and `--file-cache`.
+- **Fleet safety**: coordinate concurrent publishers via PostgreSQL atomic branch-head CAS (`UpdateBranchHeadCAS`) and protect active remote readers from compaction with TTL `reader_pins`.
 
 ```bash
 export PG_DSN="postgres://user:pass@127.0.0.1:5432/mujo"
