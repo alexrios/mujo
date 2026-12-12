@@ -43,13 +43,15 @@ mkdir -p ~/.agents/skills
 ln -s "$(pwd)/skills/mujo" ~/.agents/skills/mujo
 ```
 
-Then try a first prompt with your agent (local mode):
+Then just ask your agent what you want (the skill handles the `mujo` commands behind the scenes):
 
-> Use the mujo skill to fork two or more competing optimization hypotheses from this repo in parallel, benchmark each isolated workspace, discard the slower or failing attempts, and merge the winning branch back into main.
+Local parallel experiments:
 
-Or in shared mode (across workers or hosts using S3 and PostgreSQL):
+> Test two or three competing ways to speed up our slowest endpoint in parallel and keep only the fastest one that passes all tests.
 
-> Use the mujo skill in shared mode (`$S3_URL` and `$PG_DSN`) to test competing hypotheses in parallel, discard failing attempts, push the winning workspace checkpoint without creating WIP git commits, and restore it on a clean worker to run the full verification suite.
+Cross-machine handoff (when `S3_URL` and `PG_DSN` are configured in your environment):
+
+> Finish this refactor and save a checkpoint of the workspace so I can pick it up on my build box without making WIP commits to git.
 
 #### Local Workspace Lifecycle
 

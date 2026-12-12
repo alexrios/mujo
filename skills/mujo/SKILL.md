@@ -57,13 +57,16 @@ mujo merge --store ./store --branch main --from agent1 --policy fail
 
 ## 4. Distributed Sync (S3 + PostgreSQL)
 
-```bash
-mujo s3-push --store ./store --branch main --endpoint "$S3_URL" \
-  --bucket mujo-packs --pack-cache ./pcache --upload-workers 4 --pg-dsn "$PG_DSN"
+When the user asks to hand off a workspace, save a shareable checkpoint across machines or workers, or resume work on another host without WIP git commits, inspect the environment automatically for `S3_URL` (or `MUJO_S3_URL`), `S3_BUCKET` (default `mujo-packs`), and `PG_DSN` (or `MUJO_PG_DSN`). Handle `s3-push`, `s3-pull`, `--pack-cache`, and `--file-cache --readonly-base` behind the scenes without asking the user to supply CLI flags, and return the pushed branch/commit ref.
 
-mujo s3-pull --store ./store --branch main --endpoint "$S3_URL" \
-  --bucket mujo-packs --pack-cache ./pcache --out ./restored \
-  --file-cache ./fcache --readonly-base --pg-dsn "$PG_DSN"
+```bash
+mujo s3-push --store ./store --branch main --endpoint "${S3_URL:-$MUJO_S3_URL}" \
+  --bucket "${S3_BUCKET:-mujo-packs}" --pack-cache ./pcache --upload-workers 4 \
+  --pg-dsn "${PG_DSN:-$MUJO_PG_DSN}"
+
+mujo s3-pull --store ./store --branch main --endpoint "${S3_URL:-$MUJO_S3_URL}" \
+  --bucket "${S3_BUCKET:-mujo-packs}" --pack-cache ./pcache --out ./restored \
+  --file-cache ./fcache --readonly-base --pg-dsn "${PG_DSN:-$MUJO_PG_DSN}"
 ```
 
 `s3-push` outputs `s3_heads`, `s3_gets`, `s3_puts`, `cache_hits`, `cache_misses`, `bytes_up`, `bytes_down`. `s3-pull` outputs `{"restore": ..., "objectcas": ...}`.
