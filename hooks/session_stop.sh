@@ -7,6 +7,9 @@ set -eu
 
 PAYLOAD="$(cat)"
 MUJO_BIN="${MUJO_BIN:-$(command -v mujo || true)}"
+if [ -z "$MUJO_BIN" ] && [ -x "$HOME/.local/bin/mujo" ]; then
+  MUJO_BIN="$HOME/.local/bin/mujo"
+fi
 if [ -z "$MUJO_BIN" ]; then
   printf '{}\n'
   exit 0

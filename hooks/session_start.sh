@@ -7,6 +7,9 @@ set -eu
 
 PAYLOAD="$(cat)"
 MUJO_BIN="${MUJO_BIN:-$(command -v mujo || true)}"
+if [ -z "$MUJO_BIN" ] && [ -x "$HOME/.local/bin/mujo" ]; then
+  MUJO_BIN="$HOME/.local/bin/mujo"
+fi
 if [ -z "$MUJO_BIN" ]; then
   printf '{}\n'
   exit 0
@@ -23,7 +26,13 @@ if [ -z "$SRC" ]; then
   SRC="$(printf '%s' "$PAYLOAD" | sed -n 's/.*"cwd"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
 fi
 
-if [ -z "$SRC" ] || [ ! -d "$SRC" ]; then
+# Safety guard: never snapshot /, $HOME, missing paths, or non-git dirs unless opted in
+SRC="${SRC%/}"
+if [ -z "$SRC" ] || [ ! -d "$SRC" ] || [ "$SRC" = "/" ] || [ "$SRC" = "$HOME" ]; then
+  printf '{}\n'
+  exit 0
+fi
+if [ "${MUJO_ALLOW_NON_GIT:-0}" != "1" ] && [ ! -e "$SRC/.git" ]; then
   printf '{}\n'
   exit 0
 fi
