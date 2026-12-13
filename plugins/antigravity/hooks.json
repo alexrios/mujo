@@ -1,0 +1,30 @@
+{
+  "mujo-ephemeral-workspace": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./hooks/session_start.sh",
+        "timeout": 30
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./hooks/pre_tool_use_guard.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./hooks/session_stop.sh",
+        "timeout": 30
+      }
+    ]
+  }
+}

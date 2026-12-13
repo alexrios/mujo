@@ -5,17 +5,21 @@ REPO="alexrios/mujo"
 INSTALL_DIR="${MUJO_INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${MUJO_VERSION:-latest}"
 WITH_SKILL=0
+WITH_AGY_PLUGIN=0
 
 for arg in "$@"; do
   case "$arg" in
     --with-skill) WITH_SKILL=1 ;;
+    --with-antigravity-plugin) WITH_AGY_PLUGIN=1 ;;
     --dir=*) INSTALL_DIR="${arg#--dir=}" ;;
     --version=*) VERSION="${arg#--version=}" ;;
     -h|--help)
       cat <<'EOF'
-Usage: install.sh [--dir=<path>] [--version=<vX.Y.Z|latest>] [--with-skill]
+Usage: install.sh [--dir=<path>] [--version=<vX.Y.Z|latest>] [--with-skill] [--with-antigravity-plugin]
 
-Installs the mujo static Linux binary (and optionally the agent skill to ~/.agents/skills/mujo).
+Installs the mujo static Linux binary.
+  --with-skill               Install the portable agent skill to ~/.agents/skills/mujo
+  --with-antigravity-plugin  Install the Antigravity plugin (skill + lifecycle hooks) to ~/.gemini/config/plugins/mujo
 Set GITHUB_TOKEN if downloading from a private repository.
 EOF
       exit 0
@@ -48,6 +52,18 @@ fetch() {
     curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "$@"
   else
     curl -fsSL "$@"
+  fi
+}
+
+fetch_repo_file() {
+  REL_PATH="$1"
+  DEST_PATH="$2"
+  if [ -f "$TMPDIR/$REL_PATH" ]; then
+    cp "$TMPDIR/$REL_PATH" "$DEST_PATH"
+  elif fetch "https://raw.githubusercontent.com/$REPO/$TAG/$REL_PATH" -o "$DEST_PATH" 2>/dev/null; then
+    :
+  else
+    fetch "https://raw.githubusercontent.com/$REPO/main/$REL_PATH" -o "$DEST_PATH"
   fi
 }
 
@@ -86,12 +102,21 @@ echo "Installed mujo $TAG to $INSTALL_DIR/mujo"
 if [ "$WITH_SKILL" -eq 1 ]; then
   SKILL_DIR="${MUJO_SKILL_DIR:-$HOME/.agents/skills/mujo}"
   mkdir -p "$SKILL_DIR"
-  if [ -f "$TMPDIR/skills/mujo/SKILL.md" ]; then
-    cp "$TMPDIR/skills/mujo/SKILL.md" "$SKILL_DIR/SKILL.md"
-  else
-    fetch "https://raw.githubusercontent.com/$REPO/$TAG/skills/mujo/SKILL.md" -o "$SKILL_DIR/SKILL.md"
-  fi
+  fetch_repo_file "skills/mujo/SKILL.md" "$SKILL_DIR/SKILL.md"
   echo "Installed agent skill to $SKILL_DIR/SKILL.md"
+fi
+
+if [ "$WITH_AGY_PLUGIN" -eq 1 ]; then
+  PLUGIN_DIR="${MUJO_PLUGIN_DIR:-$HOME/.gemini/config/plugins/mujo}"
+  mkdir -p "$PLUGIN_DIR/hooks" "$PLUGIN_DIR/skills/mujo"
+  fetch_repo_file "plugins/antigravity/plugin.json" "$PLUGIN_DIR/plugin.json"
+  fetch_repo_file "plugins/antigravity/hooks.json" "$PLUGIN_DIR/hooks.json"
+  fetch_repo_file "hooks/session_start.sh" "$PLUGIN_DIR/hooks/session_start.sh"
+  fetch_repo_file "hooks/pre_tool_use_guard.sh" "$PLUGIN_DIR/hooks/pre_tool_use_guard.sh"
+  fetch_repo_file "hooks/session_stop.sh" "$PLUGIN_DIR/hooks/session_stop.sh"
+  fetch_repo_file "skills/mujo/SKILL.md" "$PLUGIN_DIR/skills/mujo/SKILL.md"
+  chmod +x "$PLUGIN_DIR/hooks/session_start.sh" "$PLUGIN_DIR/hooks/pre_tool_use_guard.sh" "$PLUGIN_DIR/hooks/session_stop.sh"
+  echo "Installed Antigravity plugin (skill + lifecycle hooks) to $PLUGIN_DIR"
 fi
 
 case ":$PATH:" in

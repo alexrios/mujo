@@ -29,6 +29,12 @@ Install the static Linux binary (`amd64` or `arm64`) and the bundled agent skill
 curl -fsSL https://raw.githubusercontent.com/alexrios/mujo/main/install.sh | sh -s -- --with-skill
 ```
 
+For Antigravity users, install the full plugin bundle (skill plus automatic `SessionStart`/`PreToolUse`/`Stop` isolation hooks) in one command:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/alexrios/mujo/main/install.sh | sh -s -- --with-antigravity-plugin
+```
+
 Or via Homebrew on Linux:
 
 ```bash
@@ -148,6 +154,7 @@ mujo/
 │   ├── manifest/        # Deterministic SHA-256 tree manifest hashing & verification
 │   └── metrics/         # OpenTelemetry SDK instruments (mujo.*) & OTLP/HTTP export to otelcol
 ├── hooks/               # SessionStart/Stop & SubagentStart/Stop auto-isolation hooks
+├── plugins/antigravity/ # Antigravity plugin manifest (plugin.json + hooks.json)
 ├── skills/mujo/         # Portable agent skill (SKILL.md)
 ├── install.sh           # Rootless Linux shell installer
 └── mise.toml            # Task runner

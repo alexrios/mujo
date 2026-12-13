@@ -1,0 +1,17 @@
+{
+  "name": "mujo",
+  "displayName": "mujo",
+  "version": "0.1.0",
+  "description": "Ephemeral copy-on-write Linux workspaces, write-guard lifecycle hooks, 3-way auto-merge, and immutable portable checkpoints for parallel coding agents.",
+  "author": {
+    "name": "Alex Rios",
+    "url": "https://github.com/alexrios"
+  },
+  "homepage": "https://github.com/alexrios/mujo",
+  "repository": "https://github.com/alexrios/mujo",
+  "suggestedPrompts": [
+    "Test two or three competing ways to speed up our slowest endpoint in parallel and keep only the fastest one that passes all tests.",
+    "Run the fast refactor locally, then dispatch the heavy benchmark suite to our build-server and bring back only the verified result.",
+    "Inspect my active mujo branches and 3-way merge the winning branch into main."
+  ]
+}
