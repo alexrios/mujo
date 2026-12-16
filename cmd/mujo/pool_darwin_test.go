@@ -215,3 +215,13 @@ func TestReapReadOnlySubtree(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDelayedMaintenanceDoesNotRecreateQueue(t *testing.T) {
+	store := t.TempDir()
+	if err := maintain(store); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(store, ".apfs")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected runtime directory: %v", err)
+	}
+}

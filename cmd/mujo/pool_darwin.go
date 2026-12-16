@@ -22,6 +22,11 @@ func runtimeDir(store string) (string, error) {
 	if err := os.Mkdir(root, 0700); err != nil && !os.IsExist(err) {
 		return "", err
 	}
+	return existingRuntimeDir(store)
+}
+
+func existingRuntimeDir(store string) (string, error) {
+	root := filepath.Join(store, ".apfs")
 	info, err := os.Lstat(root)
 	if err != nil {
 		return "", err
@@ -144,11 +149,19 @@ func (wake wakeFunc) notify(store string) bool {
 }
 
 func maintain(store string) error {
-	root, err := runtimeDir(store)
+	// A detached worker may start after the store has been removed.
+	// Only producers create the queue.
+	root, err := existingRuntimeDir(store)
+	if os.IsNotExist(err) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	lock, err := os.OpenFile(filepath.Join(root, "lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if os.IsNotExist(err) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
