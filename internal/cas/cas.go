@@ -48,26 +48,35 @@ var (
 			return &b
 		},
 	}
-	processUmask uint32 = readProcessUmask()
+	processUmask, umaskKnown = readProcessUmask()
 )
 
 // readProcessUmask reads the process umask thread-safely from /proc/self/status.
-func readProcessUmask() uint32 {
+func readProcessUmask() (uint32, bool) {
 	data, err := os.ReadFile("/proc/self/status")
 	if err != nil {
-		return 0o022
+		return 0, false
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		if strings.HasPrefix(line, "Umask:") {
 			fields := strings.Fields(line)
 			if len(fields) >= 2 {
 				if v, err := strconv.ParseUint(fields[1], 8, 32); err == nil {
-					return uint32(v)
+					return uint32(v), true
 				}
 			}
 		}
 	}
-	return 0o022
+	return 0, false
+}
+
+// Without a reliable umask (notably on macOS), always restore the manifest
+// mode. Changing the process-wide umask to query it would race with workers.
+func restoreFileMode(fd int, mode uint32) error {
+	if umaskKnown && mode&(processUmask|0o7000) == 0 {
+		return nil
+	}
+	return unix.Fchmod(fd, mode)
 }
 
 type ChunkLoc struct {
@@ -1441,9 +1450,12 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 										if err := reflink.Clone(sf, df); err != nil {
 											_, _ = io.Copy(df, sf)
 										}
+										modeErr := restoreFileMode(int(df.Fd()), rf.mode)
 										_ = df.Close()
-										if (rf.mode&processUmask) != 0 || (rf.mode&0o7000) != 0 {
-											_ = os.Chmod(dst, os.FileMode(rf.mode))
+										if modeErr != nil {
+											_ = sf.Close()
+											errOnce.Do(func() { firstErr = fmt.Errorf("chmod %s: %w", dst, modeErr) })
+											return
 										}
 										hitOK = true
 									}
@@ -1470,8 +1482,6 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 						errOnce.Do(func() { firstErr = fmt.Errorf("openat %s: %w", dst, err) })
 						return
 					}
-
-					needFchmod := (rf.mode&processUmask) != 0 || (rf.mode&0o7000) != 0
 
 					if len(rf.extents) > 0 {
 						sparseCount.Add(1)
@@ -1501,8 +1511,10 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 								chunksRead.Add(1)
 							}
 						}
-						if needFchmod {
-							_ = unix.Fchmod(fd, rf.mode)
+						if err := restoreFileMode(fd, rf.mode); err != nil {
+							_ = unix.Close(fd)
+							errOnce.Do(func() { firstErr = fmt.Errorf("chmod %s: %w", dst, err) })
+							return
 						}
 						_ = unix.Close(fd)
 						if !opts.NoXattrs && len(rf.xattrs) > 0 {
@@ -1533,8 +1545,10 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 						written += uint64(len(raw))
 						chunksRead.Add(1)
 					}
-					if needFchmod {
-						_ = unix.Fchmod(fd, rf.mode)
+					if err := restoreFileMode(fd, rf.mode); err != nil {
+						_ = unix.Close(fd)
+						errOnce.Do(func() { firstErr = fmt.Errorf("chmod %s: %w", dst, err) })
+						return
 					}
 					_ = unix.Close(fd)
 					if !opts.NoXattrs && len(rf.xattrs) > 0 {

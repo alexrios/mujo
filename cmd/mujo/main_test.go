@@ -139,3 +139,47 @@ func TestCLIProtectsUnmanagedWorkspace(t *testing.T) {
 	must(os.Symlink(empty, link))
 	reject("fork", "--store", store, "--branch", "agent", "--ws", link+"/")
 }
+
+func TestRestoreModesUnderRestrictiveUmask(t *testing.T) {
+	root := t.TempDir()
+	bin := buildCLI(t, root)
+	src, store := filepath.Join(root, "src"), filepath.Join(root, "store")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.Mkdir(src, 0755))
+	modes := map[string]os.FileMode{"file": 0644, "tool": 0755, "private": 0600, "shared": 0664}
+	for name, mode := range modes {
+		path := filepath.Join(src, name)
+		must(os.WriteFile(path, []byte(name), 0600))
+		must(os.Chmod(path, mode))
+	}
+	if out, err := exec.Command(bin, "init", "--src", src, "--store", store).CombinedOutput(); err != nil {
+		t.Fatalf("init: %v %s", err, out)
+	}
+	for _, pass := range []string{"cold", "warm"} {
+		dst := filepath.Join(root, pass)
+		cmd := exec.Command("sh", "-c", `umask 077 && exec "$@"`, "sh", bin, "restore", "--store", store, "--ref", "main", "--out", dst, "--file-cache", filepath.Join(root, "cache"))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s restore: %v %s", pass, err, out)
+		}
+		var report struct {
+			Hits int `json:"file_cache_hits"`
+		}
+		must(json.Unmarshal(out, &report))
+		if pass == "warm" && report.Hits != len(modes) {
+			t.Fatalf("expected %d cache hits, got %d", len(modes), report.Hits)
+		}
+		for name, mode := range modes {
+			info, err := os.Stat(filepath.Join(dst, name))
+			must(err)
+			if got := info.Mode().Perm(); got != mode {
+				t.Errorf("%s %s: got %04o, want %04o", pass, name, got, mode)
+			}
+		}
+	}
+}
