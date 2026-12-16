@@ -88,6 +88,14 @@ mujo verify  --a ./ws1/merged --b ./restored
 mujo discard --ws ./ws1
 ```
 
+#### Deferred initialization
+
+For short-lived experiments on one APFS volume or a Linux filesystem with reflinks, use `mujo init --lazy --src ./repo --store ./store`. Keep the store outside the source and keep the source stable during initialization. If the filesystem cannot clone the tree, run the same command without `--lazy`.
+
+The command returns a `lazy:<id>` reference. CLI and stdio forks read the local snapshot directly. The first commit, merge, restore, pin or S3 push that needs the snapshot packs it into the CAS. The local snapshot contains ordinary files even if pack encryption is configured.
+
+`compact` can remove the snapshot directory after promotion once all workspaces using it are gone. The raw ID still resolves to the original packed data. This retains those chunks even after branches advance. See [lifecycle, measurements and limitations](docs/lazy-init.md).
+
 #### Shared Distributed Sync (S3 + PostgreSQL)
 
 Use shared mode when agents run across ephemeral cloud workers or separate hosts:
