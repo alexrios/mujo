@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -179,6 +180,41 @@ func TestRestoreModesUnderRestrictiveUmask(t *testing.T) {
 			must(err)
 			if got := info.Mode().Perm(); got != mode {
 				t.Errorf("%s %s: got %04o, want %04o", pass, name, got, mode)
+			}
+		}
+	}
+}
+
+func TestLowDescriptorLimit(t *testing.T) {
+	root := t.TempDir()
+	bin := buildCLI(t, root)
+	src, store := filepath.Join(root, "src"), filepath.Join(root, "store")
+	for i := range 150 {
+		dir := filepath.Join(src, fmt.Sprint(i))
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "file"), []byte(fmt.Sprint(i)), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(args ...string) {
+		t.Helper()
+		// Lower both limits in the child so Go cannot raise the soft limit.
+		cmd := exec.Command("sh", append([]string{"-c", `ulimit -n 96 && exec "$@"`, "sh", bin}, args...)...)
+		cmd.Env = append(os.Environ(), "GOMAXPROCS=32")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v %s", args[0], err, out)
+		}
+	}
+	run("init", "--src", src, "--store", store)
+	for _, pass := range []string{"cold", "warm"} {
+		dst := filepath.Join(root, pass)
+		run("restore", "--store", store, "--ref", "main", "--out", dst, "--file-cache", filepath.Join(root, "cache"))
+		for i := range 150 {
+			data, err := os.ReadFile(filepath.Join(dst, fmt.Sprint(i), "file"))
+			if err != nil || string(data) != fmt.Sprint(i) {
+				t.Fatalf("%s file %d: %q %v", pass, i, data, err)
 			}
 		}
 	}

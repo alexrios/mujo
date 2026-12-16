@@ -322,7 +322,34 @@ func newSharedDecryptedPacks() *sharedDecryptedPacks {
 	return &sharedDecryptedPacks{packs: make(map[string][]byte)}
 }
 
+// Reserve a third of the descriptor limit each for directories and packs.
+// Leave room for concurrent file copies, open stores and the Go runtime.
+func descriptorBudget() (dirs, workers, packsPerWorker int) {
+	var lim unix.Rlimit
+	limit := 256
+	if unix.Getrlimit(unix.RLIMIT_NOFILE, &lim) == nil {
+		limit = int(min(lim.Cur, 1<<30))
+	}
+	workers = min(runtime.GOMAXPROCS(0), max(1, limit/12))
+	return min(1024, limit/3), workers, max(1, limit/3/workers)
+}
+
+func openParentDirs(root string, dirs map[string]struct{}, limit int) map[string]int {
+	fds := make(map[string]int, min(len(dirs), limit))
+	for rel := range dirs {
+		if len(fds) >= limit {
+			break
+		}
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0); err == nil {
+			fds[rel] = fd
+		}
+	}
+	return fds
+}
+
 type packReaderCache struct {
+	maxFiles   int
 	dir        string
 	encryptKey []byte
 	gcm        cipher.AEAD
@@ -339,7 +366,9 @@ func newPackReaderCacheShared(dir string, encryptKey []byte, shared *sharedDecry
 	if len(encryptKey) == 32 {
 		gcm, _ = newPackGCM(encryptKey)
 	}
+	_, _, maxFiles := descriptorBudget()
 	return &packReaderCache{
+		maxFiles:   maxFiles,
 		dir:        dir,
 		encryptKey: encryptKey,
 		gcm:        gcm,
@@ -362,6 +391,13 @@ func (p *packReaderCache) readAt(packID string, dst []byte, offset uint64) error
 	}
 	f, ok := p.files[packID]
 	if !ok {
+		if len(p.files) >= p.maxFiles {
+			for id, old := range p.files {
+				_ = old.Close()
+				delete(p.files, id)
+				break
+			}
+		}
 		path := filepath.Join(p.dir, "packs", packID+".pack")
 		var err error
 		f, err = os.Open(path)
@@ -827,16 +863,8 @@ func (s *LocalCAS) Export(opts ExportOptions) (*ExportReport, error) {
 	}
 
 	// Open parent dir FDs once for unix.Openat on Export (eliminates os.newFile + full-path walks)
-	srcDirFDs := make(map[string]int, len(srcDirs))
-	for drel := range srcDirs {
-		dpath := scanRoot
-		if drel != "." {
-			dpath = filepath.Join(scanRoot, filepath.FromSlash(drel))
-		}
-		if fd, err := unix.Open(dpath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0); err == nil {
-			srcDirFDs[drel] = fd
-		}
-	}
+	dirLimit, workers, _ := descriptorBudget()
+	srcDirFDs := openParentDirs(scanRoot, srcDirs, dirLimit)
 	defer func() {
 		for _, fd := range srcDirFDs {
 			_ = unix.Close(fd)
@@ -847,10 +875,6 @@ func (s *LocalCAS) Export(opts ExportOptions) (*ExportReport, error) {
 	var bytesRead, chunksTotal, chunksReused, deltaChunks, sparseFiles atomic.Uint64
 	results := make([]fileResult, len(jobs))
 
-	workers := runtime.GOMAXPROCS(0)
-	if workers < 1 {
-		workers = 1
-	}
 	jobCh := make(chan int, len(jobs))
 	for i := range jobs {
 		jobCh <- i
@@ -1360,16 +1384,8 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 	}
 
 	// Open parent directory FDs for unix.Openat
-	dirFDs := make(map[string]int, len(neededDirs))
-	for drel := range neededDirs {
-		dpath := opts.Out
-		if drel != "." {
-			dpath = filepath.Join(opts.Out, filepath.FromSlash(drel))
-		}
-		if fd, err := unix.Open(dpath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0); err == nil {
-			dirFDs[drel] = fd
-		}
-	}
+	dirLimit, workers, _ := descriptorBudget()
+	dirFDs := openParentDirs(opts.Out, neededDirs, dirLimit)
 	defer func() {
 		for _, fd := range dirFDs {
 			_ = unix.Close(fd)
@@ -1377,10 +1393,6 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 	}()
 
 	var bytesRestored, chunksRead, deltaReconstructions, cacheHits, cacheMisses, sparseCount atomic.Uint64
-	workers := runtime.GOMAXPROCS(0)
-	if workers < 1 {
-		workers = 1
-	}
 
 	// Shard by parent directory so each worker owns disjoint directories (zero ext4 i_rwsem contention)
 	dirList := make([][]regFile, 0, len(dirBuckets))
