@@ -1,6 +1,11 @@
 #!/usr/bin/env sh
 set -eu
 
+if [ "${MUJO_ACTIVE:-0}" = "1" ]; then
+  printf '{}\n'
+  exit 0
+fi
+
 hash_str() {
   if command -v sha256sum >/dev/null 2>&1; then
     printf '%s' "$1" | sha256sum | cut -c1-12
