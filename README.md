@@ -126,13 +126,24 @@ mujo restore --store ./store --ref main --out ./restored
 
 When `OTEL_EXPORTER_OTLP_ENDPOINT` is unset, `mujo` uses the OpenTelemetry no-op meter provider with zero runtime overhead.
 
+### Persistent sessions
+
+Start `mujo serve --stdio` once from a trusted local client. Send a JSON object per line and read one response per line. Reuse the process across workspace operations. Starting a new client or shell for each request adds process startup time. The standalone CLI and shell hooks still work independently.
+
+```json
+{"id":1,"op":"fork","store":"./store","branch":"agent1","ws":"./ws1","from":"main"}
+{"id":2,"op":"discard","ws":"./ws1"}
+```
+
+After the fork response, use the returned `merged` path, finish writes and optionally commit with the regular CLI before sending discard. [Protocol and worker lifecycle](cmd/mujo/README.md#stdio-protocol) · [Benchmark results](docs/stdio-performance.md).
+
 ### Native macOS workspaces
 
 Use the same CLI commands on macOS. Keep the store, workspace and optional `--deps` on one APFS volume. No FUSE, VM or privileged mount is required. The first fork clones each file using `clonefile(2)`. The base takes precedence over dependencies. Unchanged dependencies stay out of checkpoints. Changes to their private clones are included. Deleting a dependency does not remove it from the external dependency source.
 
 Finish writes before committing. A commit scans the tree and compares inode, ctime, mtime, mode, size and link count with a local baseline. It clones changed files and records deletions for the existing CAS exporter. The scan is not an atomic volume snapshot. Transfer the store between hosts, keeping workspace metadata local. Only portable `user.*` extended attributes are checkpointed. Names reserved for overlay markers are unsupported. Use a case-sensitive volume for trees with case collisions.
 
-After a fork, a detached worker prepares one unused clone per store. A subsequent fork of the same parent into a new directory claims it by atomic rename (`pool_hit: true`) and schedules a replacement. Concurrent misses, existing destination directories and forks with `--deps` use the ordinary clone path. This keeps external dependencies fresh. A used workspace never returns to the pool.
+After a fork, a worker prepares one unused clone per store. A subsequent fork of the same parent into a new directory claims it by atomic rename (`pool_hit: true`) and schedules a replacement. Concurrent misses, existing destination directories and forks with `--deps` use the ordinary clone path. This keeps external dependencies fresh. A used workspace never returns to the pool.
 
 On macOS, `discard` removes the workspace from its original path before returning. With `cleanup_pending: true`, physical deletion runs asynchronously. Finish writers first. A store accepts up to four queued trees, then falls back to synchronous deletion. Queued trees still occupy disk and are recoverable by the local account until deleted. If a worker stops, the next fork or discard can resume cleanup. Worker errors are recorded in `<store>/.apfs/last-error`.
 

@@ -3,6 +3,21 @@
 ## Overview
 `cmd/mujo` is the CLI entrypoint for `mujo`. It parses subcommand flags, dispatches operations to `internal/cas`, `internal/overlay`, `internal/objectcas`, `internal/pgstore`, `internal/manifest`, and `internal/metrics`, and writes single-line JSON responses to `stdout`.
 
+## Stdio protocol
+
+`mujo serve --stdio` reads UTF-8 JSON Lines from stdin. It handles requests in order and writes one JSON object to stdout per input line. Logs go to stderr. Keep requests below 64 KiB. The optional `id` is echoed when decoded. The client controls paths with the same filesystem privileges as the CLI. Connect only a trusted caller.
+
+| Operation | Required fields | Optional fields | Successful response |
+|---|---|---|---|
+| `fork` | `op`, `store`, `branch`, `ws` | `id`, `from` (default `main`), `deps` | `workspace`, `merged`, `branch`, `parent`, plus `pool_hit` on macOS |
+| `discard` | `op`, `ws` | `id` | `discarded`, plus `cleanup_pending` on macOS |
+
+Use an initialized store, a new workspace directory and the same paths for subsequent operations. Relative paths resolve against the service's working directory. Treat a response with `error` as a failed request. Unknown fields, malformed JSON, unsupported operations and ordinary filesystem errors leave the session open. Before retrying a request whose response was lost, inspect the workspace. IDs correlate replies and do not deduplicate operations.
+
+Darwin starts two persistent goroutines per session. They consume a bounded channel of 16 notifications and drain the same disk-backed queue as standalone commands. The store lock serializes maintenance within a store, including across processes. Distinct stores can progress concurrently. Under pressure a full channel blocks the sender, a pool miss clones synchronously and a full four-tree retirement queue falls back to inline removal. A successful deferred discard releases the path immediately. Errors from later cleanup are reported on stderr and in the store's `.apfs/last-error`.
+
+Close stdin to finish the session. EOF drains local worker notifications and waits for these goroutines before exit. A different process may still own the store lock. Active workspaces remain usable. A later request can resume interrupted disk maintenance. Linux keeps the existing FUSE mount and synchronous unmount paths without APFS workers.
+
 ## Interface
 - Entrypoint `[main.go:main]` dispatches the following subcommands:
   - `freeze` (`--upper`, `--out`) -> `[internal/overlay:Freeze]`

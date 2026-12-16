@@ -1,0 +1,11 @@
+iteration,hit,fork_ms,deferred,discard_ms
+0,True,51.894,True,5.552
+1,False,330.976,True,2.25
+2,True,0.858,True,1.881
+3,False,232.439,True,7.174
+4,False,268.133,False,856.812
+5,True,1.5,True,2.725
+6,False,315.514,False,891.329
+7,False,413.921,True,3.924
+8,False,403.737,False,1014.931
+9,False,370.487,True,2.914
