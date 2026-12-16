@@ -6,7 +6,7 @@
 
 ### Overview
 
-`mujo` is a pure-Go (`CGO_ENABLED=0`) static CLI and library that decouples **ephemeral workspace execution** from **immutable portable checkpoints**. It runs parallel coding agents on Linux (OverlayFS) and macOS (APFS) and exports only retained generations into a content-addressed, packed, deduplicated, optionally encrypted CAS backed by local disk or S3 + PostgreSQL.
+`mujo` is a pure-Go (`CGO_ENABLED=0`) CLI and library that decouples **ephemeral workspace execution** from **immutable portable checkpoints**. It runs parallel coding agents natively on macOS (APFS) and Linux (OverlayFS) and exports only retained generations into a content-addressed, packed, deduplicated, optionally encrypted CAS backed by local disk or S3 + PostgreSQL.
 
 ### Context
 
@@ -15,7 +15,7 @@ Parallel coding agents fork a prepared workspace, run compilers and test suites,
 Coupling a FUSE filesystem and database into the execution hot path taxes every `stat`, `open`, and build step, including the ~90% of runs that are immediately discarded. `mujo` separates the two concerns:
 
 - **Execution**: the CLI mounts `fuse-overlayfs` on Linux or clones files on APFS, optionally adding a dependency tree (`--deps`). Discarding a failed attempt removes the workspace with zero CAS or database I/O.
-- **Persistence**: freezes the Linux `upperdir` or changed APFS paths into an immutable generation (via `FICLONE` reflink or parallel copy), chunks changes with Gear-hash FastCDC + BLAKE3, applies bounded XOR deltas (max depth 4) + Zstd + optional AES-256-GCM, and writes 4 MiB packfiles with atomic branch-head CAS updates.
+- **Persistence**: freezes the Linux `upperdir` or changed APFS paths into an immutable generation (using APFS clones on macOS or `FICLONE` with a parallel copy fallback on Linux), chunks changes with Gear-hash FastCDC + BLAKE3, applies bounded XOR deltas (max depth 4) + Zstd + optional AES-256-GCM, and writes 4 MiB packfiles with atomic branch-head CAS updates.
 
 ![mujo Decoupled Architecture](docs/diagrams/mujo-architecture.png)
 
@@ -23,13 +23,32 @@ Coupling a FUSE filesystem and database into the execution hot path taxes every 
 
 #### Install & Agent Skill Setup
 
-For macOS, build from source below until a release includes the `darwin` archives. Install the released Linux binary (`amd64` or `arm64`) and the bundled agent skill (`~/.agents/skills/mujo/SKILL.md`, compatible with Antigravity, Claude Code, Codex, and other `SKILL.md` harnesses):
+The installer detects your OS and CPU and downloads the latest release to `~/.local/bin/mujo`. Both platforms ship prebuilt binaries for `arm64` and `amd64`.
+
+| Platform | Release archives | Local workspace requirements |
+|---|---|---|
+| macOS (Apple silicon or Intel) | `darwin_arm64`, `darwin_amd64` | [Native APFS clones](#native-macos-workspaces). Keep the store and workspace on the same APFS volume. No FUSE, VM or privileged mount is required. |
+| Linux (ARM64 or x86-64) | `linux_arm64`, `linux_amd64` | The default CLI uses `fuse-overlayfs` and `fusermount3` with access to `/dev/fuse`. |
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/alexrios/mujo/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+command -v mujo
+```
+
+To pin both the installer and the binary to [v0.2.5](https://github.com/alexrios/mujo/releases/tag/v0.2.5), use this command instead. The installer checks the archive against `checksums.txt` when `sha256sum` or `shasum` is available. The macOS binaries are ad hoc signed and have not been notarized.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/alexrios/mujo/v0.2.5/install.sh | sh -s -- --version=v0.2.5
+```
+
+To install the latest CLI with the portable agent skill for Codex, Claude Code, Antigravity and other `SKILL.md` harnesses, use `--with-skill`. The skill goes in `~/.agents/skills/mujo/SKILL.md`.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/alexrios/mujo/main/install.sh | sh -s -- --with-skill
 ```
 
-For Antigravity users, install the full plugin bundle (skill plus automatic `SessionStart`/`PreToolUse`/`Stop` isolation hooks) in one command:
+For the full Antigravity plugin with the skill and automatic `SessionStart`, `PreToolUse` and `Stop` isolation hooks, use `--with-antigravity-plugin`.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/alexrios/mujo/main/install.sh | sh -s -- --with-antigravity-plugin
@@ -164,7 +183,7 @@ After the fork response, use the returned `merged` path, finish writes and optio
 
 ### Native macOS workspaces
 
-Use the same CLI commands on macOS. Keep the store and workspace on one APFS volume. External `--deps` and `--overlay` files can reside on another volume at the cost of copying their contents. The dependency root may be a symlink. On case-insensitive volumes shared directories use the base spelling. No FUSE, VM or privileged mount is required. The first fork clones each file using `clonefile(2)`. The base takes precedence over dependencies. Unchanged dependencies stay out of checkpoints. Changes to their private workspace files are included. Deleting a dependency does not remove it from the external dependency source.
+Use the same CLI commands on macOS. Keep the store and workspace on one APFS volume. External `--deps` and `--overlay` files can reside on another volume at the cost of copying their contents. The dependency root may be a symlink. On case-insensitive volumes shared directories use the base spelling. No FUSE, VM or privileged mount is required. The first fork clones each regular base file using `clonefile(2)`. The base takes precedence over dependencies. Unchanged dependencies stay out of checkpoints. Changes to their private workspace files are included. Deleting a dependency does not remove it from the external dependency source.
 
 See the [integrity checks and cross-platform measurements](docs/integrity-apfs.md).
 
@@ -202,7 +221,7 @@ mujo/
 │   ├── cas/             # LocalCAS, FastCDC, MJCM/MJCI binary codecs, XOR deltas, AES-256-GCM, 3-way merge
 │   ├── objectcas/       # S3 SigV4 client, NVMe pack cache, concurrent push, LocalHTTPServer
 │   ├── pgstore/         # PostgreSQL pgx/v5 + sqlc schema, queries, generated code, PGMetaStore
-│   ├── overlay/         # Freeze (FICLONE + fallback), FuseOverlay, PersistentKernelOverlay, BtrfsSubvol
+│   ├── overlay/         # APFS clones, Freeze, FuseOverlay, PersistentKernelOverlay, BtrfsSubvol
 │   ├── manifest/        # Deterministic SHA-256 tree manifest hashing & verification
 │   └── metrics/         # OpenTelemetry SDK instruments (mujo.*) & OTLP/HTTP export to otelcol
 ├── hooks/               # SessionStart/Stop & SubagentStart/Stop auto-isolation hooks
