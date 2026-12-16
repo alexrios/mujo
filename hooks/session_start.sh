@@ -1,6 +1,11 @@
 #!/usr/bin/env sh
 set -eu
 
+if [ "${MUJO_ACTIVE:-0}" = "1" ]; then
+  printf '{}\n'
+  exit 0
+fi
+
 # Antigravity SessionStart / Claude Code SubagentStart hook.
 # Reads camelCase JSON payload on stdin, forks a throwaway mujo workspace for
 # the session/subagent, and emits valid protojson on stdout.

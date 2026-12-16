@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"mujo/internal/cas"
@@ -490,19 +492,28 @@ func main() {
 		wsDir := fs.String("ws", "", "workspace directory")
 		_ = fs.Parse(args)
 		rest := fs.Args()
+		if len(rest) > 0 && rest[0] == "--" {
+			rest = rest[1:]
+		}
 		if *wsDir == "" || len(rest) == 0 {
 			usage()
-		}
-		if rest[0] == "--" {
-			rest = rest[1:]
 		}
 		meta, err := readWorkspace(*wsDir)
 		die(err)
 		c := exec.Command(rest[0], rest[1:]...)
 		c.Dir = meta.MergedDir
+		c.Stdin = os.Stdin
 		c.Stdout = os.Stdout
 		c.Stderr = os.Stderr
-		die(c.Run())
+		if err := c.Run(); err != nil {
+			if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+				if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+					os.Exit(128 + int(ws.Signal()))
+				}
+				os.Exit(exitErr.ExitCode())
+			}
+			die(err)
+		}
 
 	case "commit":
 		fs := flag.NewFlagSet("commit", flag.ExitOnError)

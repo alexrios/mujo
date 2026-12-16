@@ -48,4 +48,5 @@ Wire the same scripts into `SubagentStart` and `SubagentStop` in `.claude/settin
 - `MUJO_HOOK_ROOT`: base directory on an `ext4` or Btrfs filesystem for hook stores and workspaces (default: `$HOME/.cache/mujo-hooks`).
 - `MUJO_DEPS_DIR`: optional read-only shared dependency layer passed to `mujo fork --deps`.
 - `MUJO_AUTO_COMMIT`: set to `1` to run `mujo commit --queued --deltas` before `mujo discard` on stop.
+- Set `MUJO_ACTIVE=1` only inside a session managed by an external wrapper. This skips workspace creation and cleanup and allows writes through the pre-tool guard.
 - `MUJO_BIN`: explicit path to the `mujo` binary if not on `PATH`.

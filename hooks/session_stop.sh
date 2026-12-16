@@ -1,6 +1,11 @@
 #!/usr/bin/env sh
 set -eu
 
+if [ "${MUJO_ACTIVE:-0}" = "1" ]; then
+  printf '{}\n'
+  exit 0
+fi
+
 # Antigravity Stop / Claude Code SubagentStop hook.
 # Automatically discards the session's throwaway mujo workspace so no mounts
 # leak. Set MUJO_AUTO_COMMIT=1 to freeze and commit before discarding.

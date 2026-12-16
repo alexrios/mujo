@@ -1,6 +1,11 @@
 #!/usr/bin/env sh
 set -eu
 
+if [ "${MUJO_ACTIVE:-0}" = "1" ]; then
+  printf '{"decision":"allow"}\n'
+  exit 0
+fi
+
 # Antigravity / Claude Code PreToolUse write-guard hook.
 # While an isolated mujo workspace is mounted for the active session, denies
 # direct write_file/edit_file calls targeting the base repository and points
