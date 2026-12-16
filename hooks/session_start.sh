@@ -1,6 +1,14 @@
 #!/usr/bin/env sh
 set -eu
 
+hash_str() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | cut -c1-12
+  else
+    printf '%s' "$1" | shasum -a 256 | cut -c1-12
+  fi
+}
+
 # Antigravity SessionStart / Claude Code SubagentStart hook.
 # Reads camelCase JSON payload on stdin, forks a throwaway mujo workspace for
 # the session/subagent, and emits valid protojson on stdout.
@@ -38,7 +46,7 @@ if [ "${MUJO_ALLOW_NON_GIT:-0}" != "1" ] && [ ! -e "$SRC/.git" ]; then
 fi
 
 ROOT="${MUJO_HOOK_ROOT:-$HOME/.cache/mujo-hooks}"
-REPO_KEY="$(printf '%s' "$SRC" | sha256sum | cut -c1-12)"
+REPO_KEY="$(hash_str "$SRC")"
 STORE="$ROOT/stores/$REPO_KEY"
 WS="$ROOT/ws/$CID"
 BRANCH="session-$CID"

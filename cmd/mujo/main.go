@@ -73,13 +73,29 @@ func die(err error) {
 }
 
 type wsMeta struct {
-	Store     string   `json:"store"`
-	Branch    string   `json:"branch"`
-	Parent    string   `json:"parent"`
-	LowerDirs []string `json:"lower_dirs"`
-	UpperDir  string   `json:"upper_dir"`
-	WorkDir   string   `json:"work_dir"`
-	MergedDir string   `json:"merged_dir"`
+	Backend     string   `json:"backend,omitempty"`
+	Store       string   `json:"store"`
+	Branch      string   `json:"branch"`
+	Parent      string   `json:"parent"`
+	BaseDir     string   `json:"base_dir,omitempty"`
+	LowerDirs   []string `json:"lower_dirs"`
+	UpperDir    string   `json:"upper_dir"`
+	WorkDir     string   `json:"work_dir"`
+	MergedDir   string   `json:"merged_dir"`
+	CloneTimeNS int64    `json:"clone_time_ns,omitempty"`
+}
+
+func (m wsMeta) toOverlayMeta(wsDir string) overlay.WorkspaceMeta {
+	return overlay.WorkspaceMeta{
+		Backend:     m.Backend,
+		WsDir:       wsDir,
+		BaseDir:     m.BaseDir,
+		LowerDirs:   m.LowerDirs,
+		UpperDir:    m.UpperDir,
+		WorkDir:     m.WorkDir,
+		MergedDir:   m.MergedDir,
+		CloneTimeNS: m.CloneTimeNS,
+	}
 }
 
 func main() {
@@ -413,22 +429,21 @@ func main() {
 			_, err := st.Restore(commit, baseCache, "")
 			die(err)
 		}
-		lowers := []string{baseCache}
-		if *deps != "" {
-			lowers = append(lowers, *deps)
-		}
-		upper := filepath.Join(*wsDir, "upper")
-		work := filepath.Join(*wsDir, "work")
-		merged := filepath.Join(*wsDir, "merged")
-		ovl := &overlay.FuseOverlay{LowerDirs: lowers, UpperDir: upper, WorkDir: work, MergedDir: merged}
-		die(ovl.Mount())
+		backend := overlay.DefaultBackend()
+		wmeta, err := backend.Create(overlay.ForkSpec{
+			Base:  baseCache,
+			Deps:  *deps,
+			WsDir: *wsDir,
+		})
+		die(err)
 		meta := wsMeta{
-			Store: *storeDir, Branch: *branch, Parent: commit,
-			LowerDirs: lowers, UpperDir: upper, WorkDir: work, MergedDir: merged,
+			Backend: wmeta.Backend, Store: *storeDir, Branch: *branch, Parent: commit,
+			BaseDir: wmeta.BaseDir, LowerDirs: wmeta.LowerDirs, UpperDir: wmeta.UpperDir,
+			WorkDir: wmeta.WorkDir, MergedDir: wmeta.MergedDir, CloneTimeNS: wmeta.CloneTimeNS,
 		}
 		mb, _ := json.Marshal(meta)
 		die(os.WriteFile(filepath.Join(*wsDir, "ws.json"), mb, 0o644))
-		emitJSON(map[string]any{"workspace": *wsDir, "merged": merged, "branch": *branch, "parent": commit})
+		emitJSON(map[string]any{"workspace": *wsDir, "merged": wmeta.MergedDir, "branch": *branch, "parent": commit})
 
 	case "exec":
 		fs := flag.NewFlagSet("exec", flag.ExitOnError)
@@ -473,8 +488,10 @@ func main() {
 		if *branch == "" {
 			*branch = meta.Branch
 		}
+		backend, err := overlay.BackendByName(meta.Backend)
+		die(err)
 		frozen := filepath.Join(*wsDir, "frozen")
-		frep, err := overlay.Freeze(meta.UpperDir, frozen)
+		frep, err := backend.Freeze(meta.toOverlayMeta(*wsDir), frozen)
 		die(err)
 		opts := cas.ExportOptions{
 			Store: *storeDir, Branch: *branch, Upper: frozen, Parent: meta.Parent,
@@ -509,8 +526,12 @@ func main() {
 		mb, err := os.ReadFile(filepath.Join(*wsDir, "ws.json"))
 		if err == nil {
 			var meta wsMeta
-			if json.Unmarshal(mb, &meta) == nil && meta.MergedDir != "" {
-				_ = (&overlay.FuseOverlay{MergedDir: meta.MergedDir}).Unmount()
+			if json.Unmarshal(mb, &meta) == nil {
+				if backend, berr := overlay.BackendByName(meta.Backend); berr == nil {
+					die(backend.Discard(meta.toOverlayMeta(*wsDir)))
+					emitJSON(map[string]any{"discarded": *wsDir})
+					return
+				}
 			}
 		}
 		die(os.RemoveAll(*wsDir))

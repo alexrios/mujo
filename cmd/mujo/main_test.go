@@ -5,12 +5,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
 func TestCLILifecycle(t *testing.T) {
-	if _, err := exec.LookPath("fuse-overlayfs"); err != nil {
-		t.Skip("fuse-overlayfs not available")
+	if runtime.GOOS == "linux" {
+		if _, err := exec.LookPath("fuse-overlayfs"); err != nil {
+			t.Skip("fuse-overlayfs not available")
+		}
 	}
 
 	td := t.TempDir()

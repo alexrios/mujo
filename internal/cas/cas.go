@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,27 +46,8 @@ var (
 			return &b
 		},
 	}
-	processUmask uint32 = readProcessUmask()
+	processUmask uint32
 )
-
-// readProcessUmask reads the process umask thread-safely from /proc/self/status.
-func readProcessUmask() uint32 {
-	data, err := os.ReadFile("/proc/self/status")
-	if err != nil {
-		return 0o022
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "Umask:") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				if v, err := strconv.ParseUint(fields[1], 8, 32); err == nil {
-					return uint32(v)
-				}
-			}
-		}
-	}
-	return 0o022
-}
 
 type ChunkLoc struct {
 	PackID     string `json:"pack_id"`
@@ -520,21 +500,10 @@ func populateFileCache(cacheDir string, fileHash Digest, srcPath string, mode ui
 		targetMode = os.FileMode(mode & 0o777)
 	}
 	tmp := fmt.Sprintf("%s.tmp.%d.%d", dst, os.Getpid(), time.Now().UnixNano())
-	sf, err := os.Open(srcPath)
-	if err != nil {
+	if err := cloneFile(srcPath, tmp, targetMode); err != nil {
+		_ = os.Remove(tmp)
 		return
 	}
-	df, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, targetMode)
-	if err != nil {
-		sf.Close()
-		return
-	}
-	if err := unix.IoctlFileClone(int(df.Fd()), int(sf.Fd())); err != nil {
-		_, _ = io.Copy(df, sf)
-	}
-	sf.Close()
-	_ = df.Close()
-	_ = os.Chmod(tmp, targetMode)
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = os.Remove(tmp)
 	}
@@ -817,8 +786,12 @@ func (s *LocalCAS) Export(opts ExportOptions) (*ExportReport, error) {
 	}
 
 	// Open parent dir FDs once for unix.Openat on Export (eliminates os.newFile + full-path walks)
+	fdLimit := dirFDCap()
 	srcDirFDs := make(map[string]int, len(srcDirs))
 	for drel := range srcDirs {
+		if fdLimit >= 0 && len(srcDirFDs) >= fdLimit {
+			break
+		}
 		dpath := scanRoot
 		if drel != "." {
 			dpath = filepath.Join(scanRoot, filepath.FromSlash(drel))
@@ -1343,8 +1316,12 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 	}
 
 	// Open parent directory FDs for unix.Openat
+	fdLimit := dirFDCap()
 	dirFDs := make(map[string]int, len(neededDirs))
 	for drel := range neededDirs {
+		if fdLimit >= 0 && len(dirFDs) >= fdLimit {
+			break
+		}
 		dpath := opts.Out
 		if drel != "." {
 			dpath = filepath.Join(opts.Out, filepath.FromSlash(drel))
@@ -1418,29 +1395,7 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 								}
 							}
 							if !hitOK {
-								sf, err := os.Open(cached)
-								if err == nil {
-									var df *os.File
-									if hasDirFD {
-										fd, oerr := unix.Openat(dirFD, rf.baseName, unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC, rf.mode)
-										if oerr == nil {
-											df = os.NewFile(uintptr(fd), dst)
-										}
-									} else {
-										df, _ = os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(rf.mode))
-									}
-									if df != nil {
-										if err := unix.IoctlFileClone(int(df.Fd()), int(sf.Fd())); err != nil {
-											_, _ = io.Copy(df, sf)
-										}
-										_ = df.Close()
-										if (rf.mode&processUmask) != 0 || (rf.mode&0o7000) != 0 {
-											_ = os.Chmod(dst, os.FileMode(rf.mode))
-										}
-										hitOK = true
-									}
-									_ = sf.Close()
-								}
+								hitOK = cloneFileFromCache(cached, dirFD, hasDirFD, rf.baseName, dst, rf.mode)
 							}
 							if hitOK {
 								cacheHits.Add(1)
