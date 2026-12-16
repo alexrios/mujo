@@ -5,22 +5,19 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestCLILifecycle(t *testing.T) {
-	if _, err := exec.LookPath("fuse-overlayfs"); err != nil {
+	if _, err := exec.LookPath("fuse-overlayfs"); runtime.GOOS == "linux" && err != nil {
 		t.Skip("fuse-overlayfs not available")
 	}
 
 	td := t.TempDir()
-	bin := filepath.Join(td, "mujo")
-	build := exec.Command("go", "build", "-o", bin, ".")
-	build.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build cli: %v\n%s", err, out)
-	}
-
+	bin := buildCLI(t, td)
 	run := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command(bin, args...)
@@ -55,4 +52,50 @@ func TestCLILifecycle(t *testing.T) {
 
 	run("verify", "--a", filepath.Join(ws, "merged"), "--b", restored)
 	run("discard", "--ws", ws)
+	if runtime.GOOS == "darwin" {
+		waitMaintenance(t, store)
+	}
+}
+
+func buildCLI(t *testing.T, td string) string {
+	t.Helper()
+	bin := filepath.Join(td, "mujo")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build cli: %v\n%s", err, out)
+	}
+
+	return bin
+}
+
+// Wait for both logical discard and physical cleanup before removing the store.
+func waitMaintenance(t *testing.T, store string) {
+	t.Helper()
+	root := filepath.Join(store, ".apfs")
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		busy := false
+		for _, entry := range entries {
+			name := entry.Name()
+			if name == "last-error" {
+				msg, _ := os.ReadFile(filepath.Join(root, name))
+				t.Fatalf("maintenance: %s", msg)
+			}
+			if name != "lock" && !strings.HasPrefix(name, "ready-") {
+				busy = true
+			}
+		}
+		if !busy {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("maintenance still active: %v", entries)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }

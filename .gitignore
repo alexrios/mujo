@@ -10,3 +10,4 @@
 .*_tmp/
 tmp/
 .DS_Store
+/.scripts/

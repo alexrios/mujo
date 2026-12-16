@@ -38,7 +38,11 @@ if [ "${MUJO_ALLOW_NON_GIT:-0}" != "1" ] && [ ! -e "$SRC/.git" ]; then
 fi
 
 ROOT="${MUJO_HOOK_ROOT:-$HOME/.cache/mujo-hooks}"
-REPO_KEY="$(printf '%s' "$SRC" | sha256sum | cut -c1-12)"
+if command -v sha256sum >/dev/null 2>&1; then
+  REPO_KEY="$(printf '%s' "$SRC" | sha256sum | cut -c1-12)"
+else
+  REPO_KEY="$(printf '%s' "$SRC" | shasum -a 256 | cut -c1-12)"
+fi
 STORE="$ROOT/stores/$REPO_KEY"
 WS="$ROOT/ws/$CID"
 BRANCH="session-$CID"

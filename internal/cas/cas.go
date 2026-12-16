@@ -24,6 +24,7 @@ import (
 
 	"mujo/internal/metrics"
 	"mujo/internal/overlay"
+	"mujo/internal/reflink"
 )
 
 const PackTargetBytes = 4 * 1024 * 1024
@@ -529,7 +530,7 @@ func populateFileCache(cacheDir string, fileHash Digest, srcPath string, mode ui
 		sf.Close()
 		return
 	}
-	if err := unix.IoctlFileClone(int(df.Fd()), int(sf.Fd())); err != nil {
+	if err := reflink.Clone(sf, df); err != nil {
 		_, _ = io.Copy(df, sf)
 	}
 	sf.Close()
@@ -1241,6 +1242,9 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 		return nil, err
 	}
 
+	if err := checkRestoreNames(opts.Out, man.Entries); err != nil {
+		return nil, err
+	}
 	prefetchSet := make(map[string]struct{})
 	if opts.PrefetchList != "" {
 		if data, err := os.ReadFile(opts.PrefetchList); err == nil {
@@ -1434,7 +1438,7 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 										df, _ = os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(rf.mode))
 									}
 									if df != nil {
-										if err := unix.IoctlFileClone(int(df.Fd()), int(sf.Fd())); err != nil {
+										if err := reflink.Clone(sf, df); err != nil {
 											_, _ = io.Copy(df, sf)
 										}
 										_ = df.Close()

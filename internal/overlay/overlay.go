@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"mujo/internal/reflink"
 )
 
 const (
@@ -67,7 +69,7 @@ func tryReflinkOrCopy(src, dst string, mode os.FileMode) (reflinked bool, bytesC
 		return false, 0, err
 	}
 
-	if err := unix.IoctlFileClone(int(df.Fd()), int(sf.Fd())); err == nil {
+	if err := reflink.Clone(sf, df); err == nil {
 		_ = df.Close()
 		_ = os.Chmod(dst, mode.Perm())
 		return true, 0, nil
