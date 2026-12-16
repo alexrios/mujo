@@ -231,7 +231,7 @@ func TestFailedRestoreDoesNotPublishBase(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if _, err := forkWorkspace(store, "test", filepath.Join(root, "ws"), "main", "", nil); err == nil {
+		if _, err := forkWorkspace(store, "test", filepath.Join(root, "ws"), "main", "", nil, nil); err == nil {
 			t.Fatal("accepted incomplete base")
 		}
 		if _, err := os.Stat(filepath.Join(store, "bases", rep.Commit)); !os.IsNotExist(err) {

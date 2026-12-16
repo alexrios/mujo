@@ -43,31 +43,9 @@ func CloneTree(src, dst string) error {
 		return err
 	}
 
-	// Check the real ancestor chain before creating anything, including
-	// through symlinks and case-insensitive aliases of the source.
-	parent := filepath.Dir(dst)
-	for {
-		_, err = os.Lstat(parent)
-		if !os.IsNotExist(err) || parent == filepath.Dir(parent) {
-			break
-		}
-		parent = filepath.Dir(parent)
-	}
-	parent, err = filepath.EvalSymlinks(parent)
+	parent, err := CheckDestination(info, dst)
 	if err != nil {
-		return err
-	}
-	for dir := parent; ; dir = filepath.Dir(dir) {
-		ancestor, err := os.Stat(dir)
-		if err != nil {
-			return err
-		}
-		if os.SameFile(info, ancestor) {
-			return fmt.Errorf("clonetree: destination inside source: %w", unix.EINVAL)
-		}
-		if dir == filepath.Dir(dir) {
-			break
-		}
+		return fmt.Errorf("clonetree: %w", err)
 	}
 	if err := checkCloneFS(src, parent); err != nil {
 		return err
@@ -101,4 +79,37 @@ func RemoveAllForce(path string) error {
 		return err
 	}
 	return os.RemoveAll(path)
+}
+
+// CheckDestination returns the closest existing real parent of an absolute
+// destination, rejecting recursive copies through symlinks and case aliases.
+func CheckDestination(info os.FileInfo, dst string) (string, error) {
+	var err error
+	// Check the real ancestor chain before creating anything, including
+	// through symlinks and case-insensitive aliases of the source.
+	parent := filepath.Dir(dst)
+	for {
+		_, err = os.Lstat(parent)
+		if !os.IsNotExist(err) || parent == filepath.Dir(parent) {
+			break
+		}
+		parent = filepath.Dir(parent)
+	}
+	parent, err = filepath.EvalSymlinks(parent)
+	if err != nil {
+		return "", err
+	}
+	for dir := parent; ; dir = filepath.Dir(dir) {
+		ancestor, err := os.Stat(dir)
+		if err != nil {
+			return "", err
+		}
+		if os.SameFile(info, ancestor) {
+			return "", fmt.Errorf("destination inside source: %w", unix.EINVAL)
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+	}
+	return parent, nil
 }

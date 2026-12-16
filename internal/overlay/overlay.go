@@ -53,8 +53,7 @@ func isOpaqueDir(path string) bool {
 			return true
 		}
 	}
-	_, err := os.Lstat(filepath.Join(path, ".wh..wh..opq"))
-	return err == nil
+	return false
 }
 
 func tryReflinkOrCopy(src, dst string, mode os.FileMode) (reflinked bool, bytesCopied uint64, err error) {
@@ -93,12 +92,24 @@ type copyTask struct {
 	mode os.FileMode
 }
 
-// Freeze creates an immutable snapshot of upperdir at out, trying ioctl(FICLONE)
-// first and falling back to parallel copy on ext4. Preserves hardlinks, symlinks,
+type dirModeTask struct {
+	dst  string
+	mode os.FileMode
+}
+
+// Freeze creates an immutable snapshot of upperdir at out, trying reflink/clonefile
+// first and falling back to parallel copy. Preserves hardlinks, symlinks,
 // POSIX modes, whiteouts (0/0 char devs and .wh.*), and opaque-dir markers.
 func Freeze(upper, out string) (*FreezeReport, error) {
+	return FreezeWithExcludes(upper, out, nil)
+}
+
+// FreezeWithExcludes creates an immutable snapshot of upperdir at out while
+// skipping any path (or descendant) listed in excludePaths.
+func FreezeWithExcludes(upper, out string, excludePaths map[string]struct{}) (*FreezeReport, error) {
 	t0 := time.Now()
-	if err := os.RemoveAll(out); err != nil {
+	excludes := NormalizeExcludePaths(excludePaths)
+	if err := RemoveAllForce(out); err != nil {
 		return nil, fmt.Errorf("remove existing out: %w", err)
 	}
 	if err := os.MkdirAll(out, 0o755); err != nil {
@@ -109,6 +120,7 @@ func Freeze(upper, out string) (*FreezeReport, error) {
 	opaqueDirs := make(map[string]struct{})
 	var copyTasks []copyTask
 	var hardlinkTasks [][2]string
+	var dirModes []dirModeTask
 	seenInodes := make(map[[2]uint64]string)
 	var symlinks uint64
 
@@ -127,10 +139,16 @@ func Freeze(upper, out string) (*FreezeReport, error) {
 			return nil, err
 		}
 		if di, err := os.Lstat(srcDir); err == nil {
-			_ = os.Chmod(dstDir, di.Mode().Perm())
+			dirModes = append(dirModes, dirModeTask{
+				dst:  dstDir,
+				mode: di.Mode().Perm(),
+			})
 		}
-		if relDir != "" && isOpaqueDir(srcDir) {
-			opaqueDirs[filepath.ToSlash(relDir)] = struct{}{}
+		if relDir != "" {
+			relDirSlash := filepath.ToSlash(relDir)
+			if !IsExcludedPath(relDirSlash, excludes) && isOpaqueDir(srcDir) {
+				opaqueDirs[relDirSlash] = struct{}{}
+			}
 		}
 
 		entries, err := os.ReadDir(srcDir)
@@ -139,9 +157,20 @@ func Freeze(upper, out string) (*FreezeReport, error) {
 		}
 		for _, de := range entries {
 			name := de.Name()
+			relPath := name
+			if relDir != "" {
+				relPath = filepath.Join(relDir, name)
+			}
+			relSlash := filepath.ToSlash(relPath)
+			if IsExcludedPath(relSlash, excludes) {
+				continue
+			}
 			if name == ".wh..wh..opq" {
 				if relDir != "" {
-					opaqueDirs[filepath.ToSlash(relDir)] = struct{}{}
+					opqRel := filepath.ToSlash(relDir)
+					if !IsExcludedPath(opqRel, excludes) {
+						opaqueDirs[opqRel] = struct{}{}
+					}
 				}
 				continue
 			}
@@ -151,15 +180,13 @@ func Freeze(upper, out string) (*FreezeReport, error) {
 				if relDir != "" {
 					whRel = filepath.ToSlash(filepath.Join(relDir, target))
 				}
-				whiteouts[whRel] = struct{}{}
+				if !IsExcludedPath(whRel, excludes) {
+					whiteouts[whRel] = struct{}{}
+				}
 				continue
 			}
 
 			srcPath := filepath.Join(srcDir, name)
-			relPath := name
-			if relDir != "" {
-				relPath = filepath.Join(relDir, name)
-			}
 			dstPath := filepath.Join(out, relPath)
 
 			info, err := os.Lstat(srcPath)
@@ -167,7 +194,7 @@ func Freeze(upper, out string) (*FreezeReport, error) {
 				return nil, fmt.Errorf("lstat %s: %w", srcPath, err)
 			}
 			if st, ok := info.Sys().(*syscall.Stat_t); ok && isWhiteoutCharDev(st) {
-				whiteouts[filepath.ToSlash(relPath)] = struct{}{}
+				whiteouts[relSlash] = struct{}{}
 				continue
 			}
 
@@ -264,6 +291,14 @@ func Freeze(upper, out string) (*FreezeReport, error) {
 		}
 	}
 
+	// Parents are visited first. Restore their modes last so they stay writable.
+	for i := len(dirModes) - 1; i >= 0; i-- {
+		dm := dirModes[i]
+		if err := os.Chmod(dm.dst, dm.mode); err != nil {
+			return nil, err
+		}
+	}
+
 	return &FreezeReport{
 		FilesCopied:    filesCopied.Load(),
 		FilesReflinked: filesReflinked.Load(),
@@ -291,9 +326,26 @@ func (f *FuseOverlay) Mount() error {
 			return err
 		}
 	}
-	lowerOpt := strings.Join(f.LowerDirs, ":")
-	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lowerOpt, f.UpperDir, f.WorkDir)
+	lowers := make([]string, len(f.LowerDirs))
+	var files []*os.File
+	for i, p := range f.LowerDirs {
+		if !strings.ContainsAny(p, `:\,`) {
+			lowers[i] = p
+			continue
+		}
+		// fuse-overlayfs splits lowerdir on colons even after libfuse
+		// unescapes options. Pass ambiguous paths as inherited directories.
+		dir, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		lowers[i] = fmt.Sprintf("/proc/self/fd/%d", 3+len(files))
+		files = append(files, dir)
+	}
+	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", strings.Join(lowers, ":"), EscapeMountOpt(f.UpperDir), EscapeMountOpt(f.WorkDir))
 	cmd := exec.Command("fuse-overlayfs", "-o", opts, f.MergedDir)
+	cmd.ExtraFiles = files
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("fuse-overlayfs mount failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}

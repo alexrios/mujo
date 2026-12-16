@@ -173,7 +173,7 @@ func (m wsMeta) fork() (err error) {
 	return f.Close()
 }
 
-func (m wsMeta) freeze(out string) (*overlay.FreezeReport, error) {
+func (m wsMeta) freeze(out string, excludes map[string]struct{}) (*overlay.FreezeReport, error) {
 	start := time.Now()
 	f, err := os.Open(m.baseline())
 	if err != nil {
@@ -204,6 +204,12 @@ func (m wsMeta) freeze(out string) (*overlay.FreezeReport, error) {
 		rel, err := filepath.Rel(m.MergedDir, src)
 		if err != nil {
 			return err
+		}
+		if overlay.IsExcludedPath(rel, excludes) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		info, err := d.Info()
 		if err != nil {
@@ -257,7 +263,7 @@ func (m wsMeta) freeze(out string) (*overlay.FreezeReport, error) {
 		return nil, err
 	}
 	for rel, old := range base {
-		if !old.Dependency {
+		if !old.Dependency && !overlay.IsExcludedPath(rel, excludes) {
 			removed = append(removed, rel)
 		}
 	}

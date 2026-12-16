@@ -63,7 +63,7 @@ func TestAPFSIncrementalCheckpoint(t *testing.T) {
 	must(os.RemoveAll(filepath.Join(merged, "replace")))
 	write(merged, "replace", "single")
 	upper := filepath.Join(root, "frozen")
-	_, err = m.freeze(upper)
+	_, err = m.freeze(upper, nil)
 	must(err)
 	write(merged, "nested/file", "later")
 	for _, name := range []string{"keep", "nested/dep", "lib/untouched"} {

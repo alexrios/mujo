@@ -92,13 +92,29 @@ func TestServeLifecycle(t *testing.T) {
 	if rpc(bad)["error"] == nil {
 		t.Fatal("accepted missing ref")
 	}
+	layer := filepath.Join(root, "context")
+	must(os.Mkdir(layer, 0755))
+	must(os.WriteFile(filepath.Join(layer, "extra"), []byte("external"), 0644))
 	for i := range 3 {
+		fork.Overlays = nil
+		if i == 1 {
+			fork.Overlays = []string{layer}
+		}
 		r := rpc(fork)
 		if r["error"] != nil {
 			t.Fatal(r)
 		}
 		if rpc(fork)["error"] == nil {
 			t.Fatal("overwrote active workspace")
+		}
+		extra, err := os.ReadFile(filepath.Join(ws, "merged", "extra"))
+		if i == 1 {
+			must(err)
+			if string(extra) != "external" {
+				t.Fatal("overlay not visible")
+			}
+		} else if !os.IsNotExist(err) {
+			t.Fatalf("unexpected overlay in ordinary workspace: %v", err)
 		}
 		file := filepath.Join(ws, "merged", "file")
 		b, err := os.ReadFile(file)

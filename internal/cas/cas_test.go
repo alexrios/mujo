@@ -999,3 +999,49 @@ func TestRestoreReadOnlyAndPrivateDirectories(t *testing.T) {
 		}
 	})
 }
+
+func TestExportReanchorsSurvivingHardlinks(t *testing.T) {
+	root := t.TempDir()
+	store := cas.NewLocalCAS(filepath.Join(root, "store"))
+	base, upper, out := filepath.Join(root, "base"), filepath.Join(root, "upper"), filepath.Join(root, "out")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.Mkdir(base, 0755))
+	must(os.Mkdir(upper, 0755))
+	a := filepath.Join(base, "a")
+	must(os.WriteFile(a, []byte("original"), 0644))
+	for _, name := range []string{"b", "c", "d", "e"} {
+		must(os.Link(a, filepath.Join(base, name)))
+	}
+	parent, err := store.Export(cas.ExportOptions{Branch: "main", Base: base, ChunkKB: 64, Compress: "zstd"})
+	must(err)
+	must(os.WriteFile(filepath.Join(upper, ".wh.b"), nil, 0644))
+	must(os.WriteFile(filepath.Join(upper, "c"), []byte("replacement"), 0644))
+	rep, err := store.Export(cas.ExportOptions{Branch: "test", Upper: upper, Parent: parent.Commit, ExcludePaths: map[string]struct{}{"a": {}}, ChunkKB: 64, Compress: "zstd"})
+	must(err)
+	_, err = store.Restore(rep.Commit, out, "")
+	must(err)
+	for _, name := range []string{"a", "b"} {
+		if _, err := os.Stat(filepath.Join(out, name)); !os.IsNotExist(err) {
+			t.Fatalf("unexpected %s: %v", name, err)
+		}
+	}
+	for name, want := range map[string]string{"c": "replacement", "d": "original", "e": "original"} {
+		data, err := os.ReadFile(filepath.Join(out, name))
+		must(err)
+		if string(data) != want {
+			t.Fatalf("%s = %q, expected %q", name, data, want)
+		}
+	}
+	d, err := os.Stat(filepath.Join(out, "d"))
+	must(err)
+	e, err := os.Stat(filepath.Join(out, "e"))
+	must(err)
+	if !os.SameFile(d, e) {
+		t.Fatal("surviving links were split")
+	}
+}

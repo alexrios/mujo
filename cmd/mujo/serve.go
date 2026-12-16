@@ -19,7 +19,32 @@ import (
 // A nil wakeFunc keeps the standalone CLI's detached maintenance process.
 type wakeFunc func(store string)
 
-func forkWorkspace(store, branch, ws, from, deps string, wake wakeFunc) (map[string]any, error) {
+func forkWorkspace(store, branch, ws, from, deps string, layers []string, wake wakeFunc) (map[string]any, error) {
+	for i, layer := range layers {
+		if layer == "" {
+			return nil, errors.New("empty overlay path")
+		}
+		root, err := filepath.Abs(layer)
+		if err != nil {
+			return nil, err
+		}
+		info, err := os.Stat(root)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("expected overlay directory: %s", root)
+		}
+		// Reject recursive projection, including through aliases of a parent.
+		dir, err := filepath.Abs(ws)
+		if err != nil {
+			return nil, err
+		}
+		if _, err = overlay.CheckDestination(info, filepath.Join(dir, "merged")); err != nil {
+			return nil, fmt.Errorf("overlay %s: %w", layer, err)
+		}
+		layers[i] = root
+	}
 	st := cas.NewLocalCAS(store)
 	commit, base, marker, err := st.ResolveForkBase(from, ws)
 	if err != nil {
@@ -50,8 +75,24 @@ func forkWorkspace(store, branch, ws, from, deps string, wake wakeFunc) (map[str
 	meta := wsMeta{Store: store, Branch: branch, Parent: commit, LowerDirs: lowers,
 		UpperDir: filepath.Join(ws, "upper"), WorkDir: filepath.Join(ws, "work"), MergedDir: filepath.Join(ws, "merged")}
 	result := map[string]any{"workspace": ws, "merged": meta.MergedDir, "branch": branch, "parent": commit}
-	if err = meta.acquire(result, wake); err != nil {
+	paths, err := meta.acquireLayers(result, wake, layers)
+	if err != nil {
 		return nil, err
+	}
+	defer func() {
+		if !published {
+			if meta.IgnoreFile != "" {
+				_ = os.Remove(meta.IgnoreFile)
+			}
+			meta.rollback()
+		}
+	}()
+	if len(layers) > 0 {
+		ignore := filepath.Join(ws, overlay.IgnoreFileName)
+		if err = overlay.WriteIgnoreFile(ignore, paths); err != nil {
+			return nil, err
+		}
+		meta.IgnoreFile = ignore
 	}
 	mb, err := json.Marshal(meta)
 	if err != nil {
@@ -65,13 +106,14 @@ func forkWorkspace(store, branch, ws, from, deps string, wake wakeFunc) (map[str
 }
 
 type request struct {
-	ID     json.RawMessage `json:"id,omitempty"`
-	Op     string          `json:"op"`
-	Store  string          `json:"store"`
-	Branch string          `json:"branch"`
-	WS     string          `json:"ws"`
-	From   string          `json:"from"`
-	Deps   string          `json:"deps"`
+	Overlays []string        `json:"overlays,omitempty"`
+	ID       json.RawMessage `json:"id,omitempty"`
+	Op       string          `json:"op"`
+	Store    string          `json:"store"`
+	Branch   string          `json:"branch"`
+	WS       string          `json:"ws"`
+	From     string          `json:"from"`
+	Deps     string          `json:"deps"`
 }
 
 func (r request) run(wake wakeFunc) (map[string]any, error) {
@@ -94,9 +136,9 @@ func (r request) run(wake wakeFunc) (map[string]any, error) {
 		} else if !os.IsNotExist(err) {
 			return nil, err
 		}
-		return forkWorkspace(r.Store, r.Branch, r.WS, r.From, r.Deps, wake)
+		return forkWorkspace(r.Store, r.Branch, r.WS, r.From, r.Deps, r.Overlays, wake)
 	case "discard":
-		if r.Store != "" || r.Branch != "" || r.From != "" || r.Deps != "" {
+		if r.Store != "" || r.Branch != "" || r.From != "" || r.Deps != "" || len(r.Overlays) > 0 {
 			return nil, errors.New("discard accepts only ws and id")
 		}
 		result := map[string]any{"discarded": r.WS}

@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,7 +31,7 @@ Core CAS subcommands:
   export    --store <dir> --branch <name> [--base <dir>] [--upper <frozen_dir>] [--parent <hash>]
             [--chunk-kb 64] [--chunker fastcdc|fixed] [--compress zstd|none] [--deltas]
             [--max-delta-chain 4] [--file-cache <dir>] [--file-cache-keep-mode] [--no-xattrs]
-            [--encrypt-key-hex <64-hex>]
+            [--encrypt-key-hex <64-hex>] [--exclude-file <path>]
   restore   --store <dir> --ref <branch_or_commit> --out <dir> [--prefetch-list <file>]
             [--file-cache <dir>] [--file-cache-keep-mode] [--readonly-base] [--no-xattrs]
             [--encrypt-key-hex <64-hex>]
@@ -50,9 +51,9 @@ ObjectCAS (S3 + NVMe pack cache + optional PostgreSQL pgx/v5 metadata):
 Workspace lifecycle subcommands:
   serve     --stdio  (JSON Lines: fork, discard)
   init      --store <dir> --src <dir> [--branch main] [--lazy]
-  fork      --store <dir> --branch <name> --ws <dir> [--from main] [--deps <dir>]
+  fork      --store <dir> --branch <name> --ws <dir> [--from main] [--deps <dir>] [--overlay <dir> ...]
   exec      --ws <dir> -- <cmd...>
-  commit    --store <dir> --branch <name> --ws <dir> [--inline|--queued] [--deltas]
+  commit    --store <dir> --branch <name> --ws <dir> [--exclude-file <path>] [--inline|--queued] [--deltas]
   discard   --ws <dir>
   branches  --store <dir>
   verify    --a <dir> --b <dir>
@@ -76,14 +77,29 @@ func die(err error) {
 	}
 }
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(v string) error {
+	if v == "" {
+		return fmt.Errorf("empty value not allowed")
+	}
+	*s = append(*s, v)
+	return nil
+}
+
 type wsMeta struct {
-	Store     string   `json:"store"`
-	Branch    string   `json:"branch"`
-	Parent    string   `json:"parent"`
-	LowerDirs []string `json:"lower_dirs"`
-	UpperDir  string   `json:"upper_dir"`
-	WorkDir   string   `json:"work_dir"`
-	MergedDir string   `json:"merged_dir"`
+	IgnoreFile string   `json:"ignore_file,omitempty"`
+	Store      string   `json:"store"`
+	Branch     string   `json:"branch"`
+	Parent     string   `json:"parent"`
+	LowerDirs  []string `json:"lower_dirs"`
+	UpperDir   string   `json:"upper_dir"`
+	WorkDir    string   `json:"work_dir"`
+	MergedDir  string   `json:"merged_dir"`
 }
 
 func checkForkPath(ws string) error {
@@ -150,6 +166,29 @@ func readWorkspace(ws string) (wsMeta, error) {
 	return m, nil
 }
 
+func loadCommitExcludes(ws string, meta wsMeta, excludeFile string) (explicit, all map[string]struct{}, err error) {
+	ignore := filepath.Join(ws, overlay.IgnoreFileName)
+	all, err = overlay.LoadIgnoreFile(ignore)
+	if err != nil {
+		if meta.IgnoreFile != "" || !errors.Is(err, os.ErrNotExist) {
+			return nil, nil, fmt.Errorf("read ignore file: %w", err)
+		}
+		all = nil
+	}
+	if excludeFile != "" {
+		explicit, err = overlay.LoadIgnoreFile(excludeFile)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read exclude file: %w", err)
+		}
+		if all == nil {
+			all = explicit
+		} else {
+			maps.Copy(all, explicit)
+		}
+	}
+	return explicit, all, nil
+}
+
 func main() {
 	if len(os.Args) < 2 || os.Args[1] == "-h" || os.Args[1] == "--help" {
 		usage()
@@ -204,12 +243,18 @@ func main() {
 		fileCacheKeepMode := fs.Bool("file-cache-keep-mode", false, "preserve file mode in --file-cache instead of 0444")
 		noXattrs := fs.Bool("no-xattrs", false, "skip user.* xattr capture for pure source repos")
 		encKeyHex := fs.String("encrypt-key-hex", "", "optional 64-hex AES-256-GCM key (or MUJO_ENCRYPT_KEY)")
+		excludeFile := fs.String("exclude-file", "", "optional newline-delimited POSIX relative paths to exclude")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *branch == "" {
 			usage()
 		}
 		encKey, err := cas.ParseEncryptKeyHex(*encKeyHex)
 		die(err)
+		var excludePaths map[string]struct{}
+		if *excludeFile != "" {
+			excludePaths, err = overlay.LoadIgnoreFile(*excludeFile)
+			die(err)
+		}
 		rep, err := cas.NewLocalCAS(*storeDir).Export(cas.ExportOptions{
 			Store:             *storeDir,
 			Branch:            *branch,
@@ -225,6 +270,7 @@ func main() {
 			FileCacheKeepMode: *fileCacheKeepMode,
 			NoXattrs:          *noXattrs,
 			EncryptKey:        encKey,
+			ExcludePaths:      excludePaths,
 		})
 		die(err)
 		emitJSON(rep)
@@ -497,13 +543,15 @@ func main() {
 		branch := fs.String("branch", "", "new workspace branch")
 		wsDir := fs.String("ws", "", "workspace directory")
 		from := fs.String("from", "main", "base ref/branch")
-		deps := fs.String("deps", "", "optional immutable dependencies directory")
+		deps := fs.String("deps", "", "optional shared immutable deps lowerdir")
+		var overlays stringSliceFlag
+		fs.Var(&overlays, "overlay", "optional read-only overlay directory layered above base (repeatable)")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *branch == "" || *wsDir == "" {
 			usage()
 		}
 		die(checkForkPath(*wsDir))
-		result, err := forkWorkspace(*storeDir, *branch, *wsDir, *from, *deps, nil)
+		result, err := forkWorkspace(*storeDir, *branch, *wsDir, *from, *deps, overlays, nil)
 		die(err)
 		emitJSON(result)
 
@@ -540,6 +588,7 @@ func main() {
 		storeDir := fs.String("store", "", "store directory")
 		branch := fs.String("branch", "", "branch name")
 		wsDir := fs.String("ws", "", "workspace directory")
+		excludeFile := fs.String("exclude-file", "", "optional newline-delimited POSIX relative paths to exclude")
 		inline := fs.Bool("inline", true, "synchronous inline commit")
 		queued := fs.Bool("queued", false, "queued async commit over frozen generation")
 		deltas := fs.Bool("deltas", false, "enable bounded XOR delta encoding")
@@ -555,14 +604,27 @@ func main() {
 		if *branch == "" {
 			*branch = meta.Branch
 		}
-		frozen := filepath.Join(*wsDir, "frozen")
-		frep, err := meta.freeze(frozen)
+		explicitExcludes, allExcludes, err := loadCommitExcludes(*wsDir, meta, *excludeFile)
 		die(err)
+		frozen, err := os.MkdirTemp(*wsDir, ".frozen-*")
+		die(err)
+		cleanupFrozen := func() { _ = overlay.RemoveAllForce(frozen) }
+		frep, err := meta.freeze(frozen, allExcludes)
+		if err != nil {
+			cleanupFrozen()
+			die(err)
+		}
 		encKey, err := cas.ParseEncryptKeyHex("")
-		die(err)
+		if err != nil {
+			cleanupFrozen()
+			die(err)
+		}
+		// Pass only explicit --exclude-file to Upper Export so an overlay that
+		// shadows an existing L1 file never deletes the inherited L1 entry.
 		opts := cas.ExportOptions{
 			Store: *storeDir, Branch: *branch, Upper: frozen, Parent: meta.Parent,
-			ChunkKB: 64, Compress: "zstd", Deltas: *deltas, MaxDeltaChain: 4,
+			ExcludePaths: explicitExcludes,
+			ChunkKB:      64, Compress: "zstd", Deltas: *deltas, MaxDeltaChain: 4,
 			EncryptKey: encKey,
 		}
 		st := cas.NewLocalCAS(*storeDir)
@@ -571,6 +633,7 @@ func main() {
 			ch, enqMS := q.Enqueue(opts)
 			res := <-ch
 			q.Close()
+			cleanupFrozen()
 			die(res.Err)
 			emitJSON(map[string]any{
 				"mode": "queued", "freeze_ms": frep.ElapsedMS, "enqueue_ms": enqMS, "export": res.Report,
@@ -578,6 +641,7 @@ func main() {
 		} else {
 			_ = inline
 			rep, err := st.Export(opts)
+			cleanupFrozen()
 			die(err)
 			emitJSON(map[string]any{
 				"mode": "inline", "freeze_ms": frep.ElapsedMS, "export": rep,

@@ -138,7 +138,8 @@ type ExportOptions struct {
 	FileCache         string // optional local immutable file CAS cache
 	FileCacheKeepMode bool
 	NoXattrs          bool
-	EncryptKey        []byte // optional 32-byte AES-256-GCM key
+	EncryptKey        []byte              // optional 32-byte AES-256-GCM key
+	ExcludePaths      map[string]struct{} // optional POSIX relative paths to omit from export
 }
 
 type RestoreOptions struct {
@@ -618,7 +619,33 @@ type walkedItem struct {
 	info os.FileInfo
 }
 
-func walkTreeEntries(root string) ([]walkedItem, []string, []string, error) {
+// Re-anchor inherited groups only after removals and upper replacements.
+// A new file at an old anchor path must not supply data for the old links.
+func repairInheritedLinks(entries, parent map[string]ManifestEntry, links []string) {
+	var orphaned []string
+	for _, k := range links {
+		if e, ok := entries[k]; ok {
+			if _, alive := entries[e.HardlinkTo]; !alive {
+				orphaned = append(orphaned, k)
+			}
+		}
+	}
+	sort.Strings(orphaned)
+	anchors := make(map[string]string)
+	for _, k := range orphaned {
+		e := entries[k]
+		old := e.HardlinkTo
+		if anchor, ok := anchors[old]; ok {
+			e.HardlinkTo = anchor
+		} else {
+			e = parent[old]
+			anchors[old] = k
+		}
+		entries[k] = e
+	}
+}
+
+func walkTreeEntries(root string, excludes map[string]struct{}) ([]walkedItem, []string, []string, error) {
 	var items []walkedItem
 	whSet := make(map[string]struct{})
 	opqSet := make(map[string]struct{})
@@ -627,7 +654,11 @@ func walkTreeEntries(root string) ([]walkedItem, []string, []string, error) {
 		var loaded []string
 		if err := json.Unmarshal(data, &loaded); err == nil {
 			for _, w := range loaded {
-				whSet[w] = struct{}{}
+				ws := overlay.NormalizeRelPath(w)
+				if ws == "" || overlay.IsExcludedPath(ws, excludes) {
+					continue
+				}
+				whSet[ws] = struct{}{}
 			}
 		}
 	}
@@ -635,7 +666,11 @@ func walkTreeEntries(root string) ([]walkedItem, []string, []string, error) {
 		var loaded []string
 		if err := json.Unmarshal(data, &loaded); err == nil {
 			for _, o := range loaded {
-				opqSet[o] = struct{}{}
+				oslash := overlay.NormalizeRelPath(o)
+				if oslash == "" || overlay.IsExcludedPath(oslash, excludes) {
+					continue
+				}
+				opqSet[oslash] = struct{}{}
 			}
 		}
 	}
@@ -657,9 +692,20 @@ func walkTreeEntries(root string) ([]walkedItem, []string, []string, error) {
 			if relDir == "" && (name == overlay.WhiteoutsFile || name == overlay.OpaqueDirsFile) {
 				continue
 			}
+			relPath := name
+			if relDir != "" {
+				relPath = filepath.Join(relDir, name)
+			}
+			relSlash := filepath.ToSlash(relPath)
+			if overlay.IsExcludedPath(relSlash, excludes) {
+				continue
+			}
 			if name == ".wh..wh..opq" {
 				if relDir != "" {
-					opqSet[filepath.ToSlash(relDir)] = struct{}{}
+					opqRel := filepath.ToSlash(relDir)
+					if !overlay.IsExcludedPath(opqRel, excludes) {
+						opqSet[opqRel] = struct{}{}
+					}
 				}
 				continue
 			}
@@ -669,26 +715,24 @@ func walkTreeEntries(root string) ([]walkedItem, []string, []string, error) {
 				if relDir != "" {
 					whRel = filepath.ToSlash(filepath.Join(relDir, target))
 				}
-				whSet[whRel] = struct{}{}
+				if !overlay.IsExcludedPath(whRel, excludes) {
+					whSet[whRel] = struct{}{}
+				}
 				continue
 			}
 			full := filepath.Join(dirPath, name)
-			relPath := name
-			if relDir != "" {
-				relPath = filepath.Join(relDir, name)
-			}
 			info, err := os.Lstat(full)
 			if err != nil {
 				return nil, nil, nil, err
 			}
 			if st, ok := info.Sys().(*syscall.Stat_t); ok && (st.Mode&syscall.S_IFMT) == syscall.S_IFCHR && unix.Major(uint64(st.Rdev)) == 0 && unix.Minor(uint64(st.Rdev)) == 0 {
-				whSet[filepath.ToSlash(relPath)] = struct{}{}
+				whSet[relSlash] = struct{}{}
 				continue
 			}
 			if info.IsDir() {
 				stack = append(stack, relPath)
 			}
-			items = append(items, walkedItem{rel: filepath.ToSlash(relPath), full: full, info: info})
+			items = append(items, walkedItem{rel: relSlash, full: full, info: info})
 		}
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].rel < items[j].rel })
@@ -822,11 +866,22 @@ func (s *LocalCAS) exportLocked(opts ExportOptions, writeRef bool) (*ExportRepor
 		}
 		parentEntries = pm.Entries
 	}
-	entries := make(map[string]ManifestEntry)
+	excludes := overlay.NormalizeExcludePaths(opts.ExcludePaths)
+	var entries map[string]ManifestEntry
+	var inheritedLinks []string
 	if opts.Upper != "" {
-		for k, v := range parentEntries {
-			entries[k] = v
+		entries = make(map[string]ManifestEntry, len(parentEntries))
+		for k, e := range parentEntries {
+			if overlay.IsExcludedPath(k, excludes) {
+				continue
+			}
+			entries[k] = e
+			if e.HardlinkTo != "" {
+				inheritedLinks = append(inheritedLinks, k)
+			}
 		}
+	} else {
+		entries = make(map[string]ManifestEntry)
 	}
 
 	scanRoot := opts.Upper
@@ -837,7 +892,7 @@ func (s *LocalCAS) exportLocked(opts ExportOptions, writeRef bool) (*ExportRepor
 		return nil, fmt.Errorf("export requires --upper or --base")
 	}
 
-	items, whiteouts, opaqueDirs, err := walkTreeEntries(scanRoot)
+	items, whiteouts, opaqueDirs, err := walkTreeEntries(scanRoot, excludes)
 	if err != nil {
 		return nil, err
 	}
@@ -859,6 +914,12 @@ func (s *LocalCAS) exportLocked(opts ExportOptions, writeRef bool) (*ExportRepor
 		}
 	}
 
+	if len(inheritedLinks) > 0 {
+		for _, it := range items {
+			delete(entries, it.rel)
+		}
+		repairInheritedLinks(entries, parentEntries, inheritedLinks)
+	}
 	seenInodes := make(map[[2]uint64]string)
 	var jobs []fileJob
 	srcDirs := map[string]struct{}{".": {}}
