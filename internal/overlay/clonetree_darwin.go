@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -46,5 +48,64 @@ func cloneTree(srcClean, dstClean string, _ os.FileInfo) error {
 		}
 		return fmt.Errorf("clonetree clonefile %s -> %s: %w", srcClean, dstClean, err)
 	}
+	if err := restoreHardlinks(srcClean, dstClean); err != nil {
+		_ = RemoveAllForce(dstClean)
+		return err
+	}
 	return nil
+}
+
+// Recursive APFS clones give each name its own inode. Reconnect siblings
+// inside the clone, never linking a cloned file back to the source.
+func restoreHardlinks(src, dst string) error {
+	root, err := os.OpenRoot(dst)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	seen := make(map[[2]uint64]string)
+	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		st := info.Sys().(*syscall.Stat_t)
+		if st.Nlink < 2 {
+			return nil
+		}
+		name, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		key := [2]uint64{uint64(st.Dev), st.Ino}
+		first, ok := seen[key]
+		if !ok {
+			seen[key] = name
+			return nil
+		}
+		dir := filepath.Dir(name)
+		parent, err := root.Stat(dir)
+		if err != nil {
+			return err
+		}
+		mode := parent.Mode()
+		if mode.Perm()&0700 != 0700 {
+			if err := root.Chmod(dir, mode|0700); err != nil {
+				return err
+			}
+		}
+		if err := root.Remove(name); err != nil {
+			return err
+		}
+		if err := root.Link(first, name); err != nil {
+			return err
+		}
+		if mode.Perm()&0700 != 0700 {
+			return root.Chmod(dir, mode)
+		}
+		return nil
+	})
 }

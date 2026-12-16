@@ -37,6 +37,9 @@ func TestCloneTreeDarwinAPFS(t *testing.T) {
 	if err := unix.Lsetxattr(filepath.Join(src, "a.txt"), "user.clonetree", []byte("ok"), 0); err != nil {
 		t.Fatalf("setxattr: %v", err)
 	}
+	if err := os.Link(filepath.Join(src, "a.txt"), filepath.Join(src, "nested", "rodir", "alias")); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Chmod(filepath.Join(src, "nested", "rodir"), 0o555); err != nil {
 		t.Fatal(err)
 	}
@@ -71,6 +74,10 @@ func TestCloneTreeDarwinAPFS(t *testing.T) {
 
 	srcInfo, _ := os.Lstat(filepath.Join(src, "a.txt"))
 	dstInfo, _ := os.Lstat(filepath.Join(dst, "a.txt"))
+	alias, err := os.Stat(filepath.Join(dst, "nested", "rodir", "alias"))
+	if err != nil || !os.SameFile(dstInfo, alias) {
+		t.Fatalf("hardlink lost: %v", err)
+	}
 	if srcInfo.Sys().(*syscall.Stat_t).Ino == dstInfo.Sys().(*syscall.Stat_t).Ino {
 		t.Fatalf("expected distinct inodes for APFS CoW clone")
 	}
