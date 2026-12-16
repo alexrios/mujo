@@ -149,14 +149,15 @@ type RestoreReport struct {
 }
 
 type CompactReport struct {
-	PacksBefore        uint64  `json:"packs_before"`
-	PacksAfter         uint64  `json:"packs_after"`
-	PacksRepacked      uint64  `json:"packs_repacked"`
-	PacksDeleted       uint64  `json:"packs_deleted"`
-	PacksPinnedSkipped uint64  `json:"packs_pinned_skipped"`
-	ExpiredPinsPurged  uint64  `json:"expired_pins_purged"`
-	BytesReclaimed     uint64  `json:"bytes_reclaimed"`
-	ElapsedMS          float64 `json:"elapsed_ms"`
+	PacksBefore          uint64  `json:"packs_before"`
+	PacksAfter           uint64  `json:"packs_after"`
+	PacksRepacked        uint64  `json:"packs_repacked"`
+	PacksDeleted         uint64  `json:"packs_deleted"`
+	PacksPinnedSkipped   uint64  `json:"packs_pinned_skipped"`
+	ExpiredPinsPurged    uint64  `json:"expired_pins_purged"`
+	LazySnapshotsDeleted uint64  `json:"lazy_snapshots_deleted,omitempty"`
+	BytesReclaimed       uint64  `json:"bytes_reclaimed"`
+	ElapsedMS            float64 `json:"elapsed_ms"`
 }
 
 type LocalCAS struct {
@@ -256,6 +257,19 @@ func (s *LocalCAS) loadManifest(commit string) (*CommitManifest, error) {
 func (s *LocalCAS) ResolveRef(ref string) (string, error) {
 	if data, err := os.ReadFile(filepath.Join(s.Dir, "refs", ref)); err == nil {
 		return strings.TrimSpace(string(data)), nil
+	}
+	if id, ok := ParseLazyID(ref); ok {
+		if fi, err := os.Stat(s.LazyDir(id)); err == nil && fi.IsDir() {
+			return ref, nil
+		}
+		if data, err := os.ReadFile(s.lazyPromotedPath(id)); err == nil {
+			commit := strings.TrimSpace(string(data))
+			if commit != "" {
+				if _, merr := os.Stat(filepath.Join(s.Dir, "manifests", commit+".json")); merr == nil {
+					return commit, nil
+				}
+			}
+		}
 	}
 	if _, err := os.Stat(filepath.Join(s.Dir, "manifests", ref+".json")); err == nil {
 		return ref, nil
@@ -643,6 +657,15 @@ func (r fdReader) Read(p []byte) (int, error) {
 }
 
 func (s *LocalCAS) Export(opts ExportOptions) (*ExportReport, error) {
+	lk, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock(lk)
+	return s.exportLocked(opts, true)
+}
+
+func (s *LocalCAS) exportLocked(opts ExportOptions, writeRef bool) (*ExportReport, error) {
 	t0 := time.Now()
 	if opts.ChunkKB <= 0 {
 		opts.ChunkKB = 64
@@ -654,13 +677,43 @@ func (s *LocalCAS) Export(opts ExportOptions) (*ExportReport, error) {
 		opts.MaxDeltaChain = 4
 	}
 
-	lk, err := s.lock()
-	if err != nil {
-		return nil, err
-	}
-	defer unlock(lk)
 	if err := s.ensureDirs(); err != nil {
 		return nil, err
+	}
+
+	var refPath string
+	var currentHead string
+	if writeRef {
+		refPath = filepath.Join(s.Dir, "refs", filepath.FromSlash(opts.Branch))
+		if b, err := os.ReadFile(refPath); err == nil {
+			currentHead = strings.TrimSpace(string(b))
+		}
+		// Validate expected parent BEFORE promoting lazy refs so a rejected conflict
+		// never mutates packs, manifests, or branch refs.
+		if opts.Parent != "" && currentHead != "" && currentHead != opts.Parent {
+			if s.peekPromotedLazy(currentHead) != s.peekPromotedLazy(opts.Parent) {
+				metrics.RecordCASConflict(context.Background())
+				return nil, fmt.Errorf("conflict: branch %q head is %q, expected parent %q", opts.Branch, currentHead, opts.Parent)
+			}
+		}
+		if IsLazyRef(currentHead) {
+			promoted, perr := s.promoteLazyLocked(currentHead, opts.EncryptKey)
+			if perr != nil {
+				return nil, perr
+			}
+			currentHead = promoted
+		}
+		if IsLazyRef(opts.Parent) {
+			promoted, perr := s.promoteLazyLocked(opts.Parent, opts.EncryptKey)
+			if perr != nil {
+				return nil, perr
+			}
+			opts.Parent = promoted
+		}
+		if opts.Parent != "" && currentHead != "" && currentHead != opts.Parent {
+			metrics.RecordCASConflict(context.Background())
+			return nil, fmt.Errorf("conflict: branch %q head is %q, expected parent %q", opts.Branch, currentHead, opts.Parent)
+		}
 	}
 
 	idx, err := s.loadIndex()
@@ -668,18 +721,8 @@ func (s *LocalCAS) Export(opts ExportOptions) (*ExportReport, error) {
 		return nil, err
 	}
 
-	refPath := filepath.Join(s.Dir, "refs", opts.Branch)
-	var currentHead string
-	if b, err := os.ReadFile(refPath); err == nil {
-		currentHead = strings.TrimSpace(string(b))
-	}
-	if opts.Parent != "" && currentHead != "" && currentHead != opts.Parent {
-		metrics.RecordCASConflict(context.Background())
-		return nil, fmt.Errorf("conflict: branch %q head is %q, expected parent %q", opts.Branch, currentHead, opts.Parent)
-	}
-
 	parentCommit := opts.Parent
-	if parentCommit == "" {
+	if parentCommit == "" && writeRef {
 		parentCommit = currentHead
 	}
 	parentEntries := make(map[string]ManifestEntry)
@@ -1141,8 +1184,10 @@ func (s *LocalCAS) Export(opts ExportOptions) (*ExportReport, error) {
 		return nil, err
 	}
 	bytesWritten += uint64(len(manBytes))
-	if err := atomicWrite(refPath, []byte(commitHash)); err != nil {
-		return nil, err
+	if writeRef {
+		if err := atomicWrite(refPath, []byte(commitHash)); err != nil {
+			return nil, err
+		}
 	}
 
 	elapsed := time.Since(t0)
@@ -1198,11 +1243,17 @@ func (s *LocalCAS) Restore(ref, out, prefetchList string) (*RestoreReport, error
 // --file-cache + --readonly-base, and sparse + user.* xattrs.
 func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, error) {
 	t0 := time.Now()
-	idx, err := s.loadIndex()
+	commit, err := s.ResolveRef(opts.Ref)
 	if err != nil {
 		return nil, err
 	}
-	commit, err := s.ResolveRef(opts.Ref)
+	if IsLazyRef(commit) {
+		commit, err = s.PromoteLazy(opts.Ref, opts.EncryptKey)
+		if err != nil {
+			return nil, err
+		}
+	}
+	idx, err := s.loadIndex()
 	if err != nil {
 		return nil, err
 	}
@@ -1601,11 +1652,17 @@ func (s *LocalCAS) PinWithTTL(ref, pinID string, ttl time.Duration) (*PinRecord,
 	if err := s.ensureDirs(); err != nil {
 		return nil, err
 	}
-	idx, err := s.loadIndex()
+	commit, err := s.ResolveRef(ref)
 	if err != nil {
 		return nil, err
 	}
-	commit, err := s.ResolveRef(ref)
+	if IsLazyRef(commit) {
+		commit, err = s.promoteLazyLocked(ref, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	idx, err := s.loadIndex()
 	if err != nil {
 		return nil, err
 	}
@@ -1696,25 +1753,25 @@ func (s *LocalCAS) CompactWithOptions(deadThreshold float64, encryptKey []byte) 
 	}
 
 	liveChunks := make(map[Digest]struct{})
+	liveLazyIDs := make(map[string]struct{})
 	pinnedPacks := make(map[string]struct{})
 	var expiredPinsPurged uint64
 	now := time.Now().UTC()
 
-	refEntries, _ := os.ReadDir(filepath.Join(s.Dir, "refs"))
-	for _, de := range refEntries {
-		if de.IsDir() || strings.HasPrefix(de.Name(), ".") {
-			continue
+	if err := s.walkRefFiles(func(_ string, commit string) error {
+		if commit == "" {
+			return nil
 		}
-		b, err := os.ReadFile(filepath.Join(s.Dir, "refs", de.Name()))
-		if err != nil {
-			continue
+		if id, ok := ParseLazyID(commit); ok {
+			liveLazyIDs[id] = struct{}{}
+			return nil
 		}
-		commit := strings.TrimSpace(string(b))
-		if commit != "" {
-			if err := s.collectCommitChunks(idx, commit, liveChunks); err != nil {
-				return nil, err
-			}
-		}
+		return s.collectCommitChunks(idx, commit, liveChunks)
+	}); err != nil {
+		return nil, err
+	}
+	if err := s.collectActiveLazyPromotedCommitsLocked(idx, liveChunks); err != nil {
+		return nil, err
 	}
 	pinEntries, _ := os.ReadDir(filepath.Join(s.Dir, "pins"))
 	for _, de := range pinEntries {
@@ -1869,18 +1926,21 @@ func (s *LocalCAS) CompactWithOptions(deadThreshold float64, encryptKey []byte) 
 		}
 	}
 
+	lazyDeleted := s.cleanLazySnapshotsLocked(liveLazyIDs)
+
 	elapsed := time.Since(t0)
 	metrics.RecordCompact(context.Background(), expiredPinsPurged, elapsed)
 
 	return &CompactReport{
-		PacksBefore:        packsBefore,
-		PacksAfter:         packsAfter,
-		PacksRepacked:      packsRepacked,
-		PacksDeleted:       packsDeleted,
-		PacksPinnedSkipped: packsPinnedSkipped,
-		ExpiredPinsPurged:  expiredPinsPurged,
-		BytesReclaimed:     bytesReclaimed,
-		ElapsedMS:          float64(elapsed.Nanoseconds()) / 1e6,
+		PacksBefore:          packsBefore,
+		PacksAfter:           packsAfter,
+		PacksRepacked:        packsRepacked,
+		PacksDeleted:         packsDeleted,
+		PacksPinnedSkipped:   packsPinnedSkipped,
+		ExpiredPinsPurged:    expiredPinsPurged,
+		LazySnapshotsDeleted: lazyDeleted,
+		BytesReclaimed:       bytesReclaimed,
+		ElapsedMS:            float64(elapsed.Nanoseconds()) / 1e6,
 	}, nil
 }
 

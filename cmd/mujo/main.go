@@ -45,7 +45,7 @@ ObjectCAS (S3 + NVMe pack cache + optional PostgreSQL pgx/v5 metadata):
             [--no-xattrs] [--pg-dsn <dsn>] [--encrypt-key-hex <64-hex>]
 
 Workspace lifecycle subcommands:
-  init      --store <dir> --src <dir> [--branch main]
+  init      --store <dir> --src <dir> [--branch main] [--lazy]
   fork      --store <dir> --branch <name> --ws <dir> [--from main] [--deps <dir>]
   exec      --ws <dir> -- <cmd...>
   commit    --store <dir> --branch <name> --ws <dir> [--inline|--queued] [--deltas]
@@ -233,11 +233,15 @@ func main() {
 		if *storeDir == "" || *branch == "" || *endpoint == "" {
 			usage()
 		}
-		_, err := cas.ParseEncryptKeyHex(*encKeyHex)
+		encKey, err := cas.ParseEncryptKeyHex(*encKeyHex)
 		die(err)
 		s3c := objectcas.NewS3Client(*endpoint, *bucket, *ak, *sk, *sigv4)
 		ost := objectcas.NewObjectCASStoreWithCache(*storeDir, s3c, *packCache)
 		ost.UploadWorkers = *uploadWorkers
+		if refVal, rerr := ost.Local.ResolveRef(*branch); rerr == nil && cas.IsLazyRef(refVal) {
+			_, perr := ost.Local.PromoteLazy(*branch, encKey)
+			die(perr)
+		}
 		die(ost.Push(*branch))
 		if *pgDSN != "" {
 			ctx := context.Background()
@@ -246,8 +250,17 @@ func main() {
 			defer pg.Close()
 			commit, err := ost.Local.ResolveRef(*branch)
 			die(err)
+			if cas.IsLazyRef(commit) {
+				commit, err = ost.Local.PromoteLazy(*branch, encKey)
+				die(err)
+			}
+			expParent := *expectedParent
+			if cas.IsLazyRef(expParent) {
+				expParent, err = ost.Local.PromoteLazy(expParent, encKey)
+				die(err)
+			}
 			die(pg.RecordCommit(ctx, commit, nil, "manifests/"+commit+".json"))
-			die(pg.UpdateBranchHeadCAS(ctx, *branch, commit, *expectedParent))
+			die(pg.UpdateBranchHeadCAS(ctx, *branch, commit, expParent))
 		}
 		m := ost.Metrics()
 		metrics.RecordS3(rootCtx, m.S3Heads, m.S3Gets, m.S3Puts, m.CacheHits, m.CacheMisses)
@@ -396,9 +409,16 @@ func main() {
 		storeDir := fs.String("store", "", "store directory")
 		src := fs.String("src", "", "source tree directory")
 		branch := fs.String("branch", "main", "initial branch name")
+		lazy := fs.Bool("lazy", false, "create instant CoW snapshot without packing CAS until needed")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *src == "" {
 			usage()
+		}
+		if *lazy {
+			rep, err := cas.NewLocalCAS(*storeDir).InitLazy(*src, *branch)
+			die(err)
+			emitJSON(rep)
+			return
 		}
 		rep, err := cas.NewLocalCAS(*storeDir).Export(cas.ExportOptions{
 			Store:    *storeDir,
@@ -422,12 +442,23 @@ func main() {
 			usage()
 		}
 		st := cas.NewLocalCAS(*storeDir)
-		commit, err := st.ResolveRef(*from)
+		commit, lazyDir, isLazy, err := st.ResolveForkBase(*from, *wsDir)
 		die(err)
-		baseCache := filepath.Join(*storeDir, "bases", commit)
-		if _, err := os.Stat(baseCache); os.IsNotExist(err) {
-			_, err := st.Restore(commit, baseCache, "")
-			die(err)
+		var baseCache string
+		if isLazy {
+			baseCache = lazyDir
+		} else {
+			encKey, kerr := cas.ParseEncryptKeyHex("")
+			die(kerr)
+			baseCache = filepath.Join(*storeDir, "bases", commit)
+			if _, err := os.Stat(baseCache); os.IsNotExist(err) {
+				_, err := st.RestoreWithOptions(cas.RestoreOptions{
+					Ref:        commit,
+					Out:        baseCache,
+					EncryptKey: encKey,
+				})
+				die(err)
+			}
 		}
 		backend := overlay.DefaultBackend()
 		wmeta, err := backend.Create(overlay.ForkSpec{
@@ -435,14 +466,28 @@ func main() {
 			Deps:  *deps,
 			WsDir: *wsDir,
 		})
-		die(err)
+		if err != nil {
+			if isLazy {
+				if id, ok := cas.ParseLazyID(commit); ok {
+					_ = st.UnregisterLazyWorkspace(id, *wsDir)
+				}
+			}
+			die(err)
+		}
 		meta := wsMeta{
 			Backend: wmeta.Backend, Store: *storeDir, Branch: *branch, Parent: commit,
 			BaseDir: wmeta.BaseDir, LowerDirs: wmeta.LowerDirs, UpperDir: wmeta.UpperDir,
 			WorkDir: wmeta.WorkDir, MergedDir: wmeta.MergedDir, CloneTimeNS: wmeta.CloneTimeNS,
 		}
 		mb, _ := json.Marshal(meta)
-		die(os.WriteFile(filepath.Join(*wsDir, "ws.json"), mb, 0o644))
+		if err := os.WriteFile(filepath.Join(*wsDir, "ws.json"), mb, 0o644); err != nil {
+			if isLazy {
+				if id, ok := cas.ParseLazyID(commit); ok {
+					_ = st.UnregisterLazyWorkspace(id, *wsDir)
+				}
+			}
+			die(err)
+		}
 		emitJSON(map[string]any{"workspace": *wsDir, "merged": wmeta.MergedDir, "branch": *branch, "parent": commit})
 
 	case "exec":
@@ -493,9 +538,12 @@ func main() {
 		frozen := filepath.Join(*wsDir, "frozen")
 		frep, err := backend.Freeze(meta.toOverlayMeta(*wsDir), frozen)
 		die(err)
+		encKey, err := cas.ParseEncryptKeyHex("")
+		die(err)
 		opts := cas.ExportOptions{
 			Store: *storeDir, Branch: *branch, Upper: frozen, Parent: meta.Parent,
 			ChunkKB: 64, Compress: "zstd", Deltas: *deltas, MaxDeltaChain: 4,
+			EncryptKey: encKey,
 		}
 		st := cas.NewLocalCAS(*storeDir)
 		if *queued {
@@ -529,6 +577,11 @@ func main() {
 			if json.Unmarshal(mb, &meta) == nil {
 				if backend, berr := overlay.BackendByName(meta.Backend); berr == nil {
 					die(backend.Discard(meta.toOverlayMeta(*wsDir)))
+					if meta.Store != "" {
+						if id, ok := cas.ParseLazyID(meta.Parent); ok {
+							_ = cas.NewLocalCAS(meta.Store).UnregisterLazyWorkspace(id, *wsDir)
+						}
+					}
 					emitJSON(map[string]any{"discarded": *wsDir})
 					return
 				}
