@@ -6,7 +6,7 @@
 
 ### Overview
 
-`mujo` is a pure-Go (`CGO_ENABLED=0`) static CLI and library that decouples **ephemeral workspace execution** from **immutable portable checkpoints**. It runs parallel coding agents on native Linux copy-on-write filesystems (OverlayFS or Btrfs) and exports only retained generations into a content-addressed, packed, deduplicated, optionally encrypted CAS backed by local disk or S3 + PostgreSQL.
+`mujo` is a pure-Go (`CGO_ENABLED=0`) static CLI and library that decouples **ephemeral workspace execution** from **immutable portable checkpoints**. It runs parallel coding agents on Linux (OverlayFS) and macOS (APFS) and exports only retained generations into a content-addressed, packed, deduplicated, optionally encrypted CAS backed by local disk or S3 + PostgreSQL.
 
 ### Context
 
@@ -14,8 +14,8 @@ Parallel coding agents fork a prepared workspace, run compilers and test suites,
 
 Coupling a FUSE filesystem and database into the execution hot path taxes every `stat`, `open`, and build step, including the ~90% of runs that are immediately discarded. `mujo` separates the two concerns:
 
-- **Execution**: runs directly on `fuse-overlayfs`, kernel `overlayfs`, or Btrfs snapshots with optional shared read-only dependency layers (`--deps`). Discarding a failed attempt is `umount + rm -rf` with zero CAS or database I/O.
-- **Persistence**: freezes the private `upperdir` into an immutable generation (via `FICLONE` reflink or parallel copy), chunks changes with Gear-hash FastCDC + BLAKE3, applies bounded XOR deltas (max depth 4) + Zstd + optional AES-256-GCM, and writes 4 MiB packfiles with atomic branch-head CAS updates.
+- **Execution**: the CLI mounts `fuse-overlayfs` on Linux or clones files on APFS, optionally adding a dependency tree (`--deps`). Discarding a failed attempt removes the workspace with zero CAS or database I/O.
+- **Persistence**: freezes the Linux `upperdir` or changed APFS paths into an immutable generation (via `FICLONE` reflink or parallel copy), chunks changes with Gear-hash FastCDC + BLAKE3, applies bounded XOR deltas (max depth 4) + Zstd + optional AES-256-GCM, and writes 4 MiB packfiles with atomic branch-head CAS updates.
 
 ![mujo Decoupled Architecture](docs/diagrams/mujo-architecture.png)
 
@@ -23,7 +23,7 @@ Coupling a FUSE filesystem and database into the execution hot path taxes every 
 
 #### Install & Agent Skill Setup
 
-Install the static Linux binary (`amd64` or `arm64`) and the bundled agent skill (`~/.agents/skills/mujo/SKILL.md`, compatible with Antigravity, Claude Code, Codex, and other `SKILL.md` harnesses):
+For macOS, build from source below until a release includes the `darwin` archives. Install the released Linux binary (`amd64` or `arm64`) and the bundled agent skill (`~/.agents/skills/mujo/SKILL.md`, compatible with Antigravity, Claude Code, Codex, and other `SKILL.md` harnesses):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/alexrios/mujo/main/install.sh | sh -s -- --with-skill
@@ -126,10 +126,18 @@ mujo restore --store ./store --ref main --out ./restored
 
 When `OTEL_EXPORTER_OTLP_ENDPOINT` is unset, `mujo` uses the OpenTelemetry no-op meter provider with zero runtime overhead.
 
+### Native macOS workspaces
+
+Use the same CLI commands on macOS. Keep the store, workspace and optional `--deps` on one APFS volume. No FUSE, VM or privileged mount is required. A fork clones each file using `clonefile(2)`. The base takes precedence over dependencies. Unchanged dependencies stay out of checkpoints. Changes to their private clones are included. Deleting a dependency does not remove it from the external dependency source.
+
+Finish writes before committing. A commit scans the tree and compares inode, ctime, mtime, mode, size and link count with a local baseline. It clones changed files and records deletions for the existing CAS exporter. The scan is not an atomic volume snapshot. Transfer the store between hosts, keeping workspace metadata local. Only portable `user.*` extended attributes are checkpointed. Names reserved for overlay markers are unsupported. Use a case-sensitive volume for trees with case collisions.
+
+Fork, scan and discard costs grow with the number of paths. See [real repository measurements](docs/apfs-benchmarks.md) for cold and warm timings.
+
 ### Dependencies
 
 - **Runtime**:
-  - Linux with `fuse-overlayfs` + `fusermount3` (unprivileged), kernel `overlayfs` (`podman unshare` or `CAP_SYS_ADMIN`), or a Btrfs mount (`btrfs-progs`).
+  - macOS with APFS, or Linux with `fuse-overlayfs` + `fusermount3` (unprivileged), kernel `overlayfs` (`podman unshare` or `CAP_SYS_ADMIN`), or a Btrfs mount (`btrfs-progs`).
   - Optional (shared mode): PostgreSQL 16+ and any S3-compatible object store (AWS S3, R2, MinIO).
   - Optional (observability): an OpenTelemetry Collector (`otelcol`) reachable via `OTEL_EXPORTER_OTLP_ENDPOINT`.
 - **Build & Development**:
@@ -156,7 +164,7 @@ mujo/
 ├── hooks/               # SessionStart/Stop & SubagentStart/Stop auto-isolation hooks
 ├── plugins/antigravity/ # Antigravity plugin manifest (plugin.json + hooks.json)
 ├── skills/mujo/         # Portable agent skill (SKILL.md)
-├── install.sh           # Rootless Linux shell installer
+├── install.sh           # Linux and macOS shell installer
 └── mise.toml            # Task runner
 ```
 

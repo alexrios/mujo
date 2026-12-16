@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -353,15 +354,19 @@ func TestSparseFileAndUserXattrs(t *testing.T) {
 	src := filepath.Join(td, "src")
 	_ = os.MkdirAll(src, 0o755)
 
-	// Create a 1 MiB sparse file with only 8 KiB of actual data (4 KiB at 0, 4 KiB at 1 MiB - 4 KiB)
+	size := int64(1 << 20)
+	if runtime.GOOS == "darwin" {
+		// APFS can allocate the whole file for small truncations.
+		size = 64 << 20
+	}
 	sparsePath := filepath.Join(src, "sparse.bin")
 	f, err := os.Create(sparsePath)
 	if err != nil {
 		t.Fatalf("create sparse: %v", err)
 	}
-	_ = f.Truncate(1024 * 1024)
+	_ = f.Truncate(size)
 	_, _ = f.WriteAt(bytes.Repeat([]byte("A"), 4096), 0)
-	_, _ = f.WriteAt(bytes.Repeat([]byte("B"), 4096), 1024*1024-4096)
+	_, _ = f.WriteAt(bytes.Repeat([]byte("B"), 4096), size-4096)
 	_ = f.Close()
 
 	// Attach a user.* xattr (ignore if tmpfs/fs doesn't support user xattrs)
@@ -390,7 +395,7 @@ func TestSparseFileAndUserXattrs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat restored sparse: %v", err)
 	}
-	if info.Size() != 1024*1024 {
+	if info.Size() != size {
 		t.Fatalf("logical size mismatch: %d", info.Size())
 	}
 	st := info.Sys().(*syscall.Stat_t)

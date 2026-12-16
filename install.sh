@@ -17,7 +17,7 @@ for arg in "$@"; do
       cat <<'EOF'
 Usage: install.sh [--dir=<path>] [--version=<vX.Y.Z|latest>] [--with-skill] [--with-antigravity-plugin]
 
-Installs the mujo static Linux binary.
+Installs the mujo Linux or macOS binary.
   --with-skill               Install the portable agent skill to ~/.agents/skills/mujo
   --with-antigravity-plugin  Install the Antigravity plugin (skill + lifecycle hooks) to ~/.gemini/config/plugins/mujo
 Set GITHUB_TOKEN if downloading from a private repository.
@@ -32,10 +32,11 @@ EOF
 done
 
 OS="$(uname -s)"
-if [ "$OS" != "Linux" ]; then
-  echo "mujo requires Linux (detected: $OS)." >&2
-  exit 1
-fi
+case "$OS" in
+  Linux) PLATFORM=linux ;;
+  Darwin) PLATFORM=darwin ;;
+  *) echo "Unsupported OS: $OS" >&2; exit 1 ;;
+esac
 
 ARCH="$(uname -m)"
 case "$ARCH" in
@@ -78,7 +79,7 @@ else
 fi
 
 VER_NO_V="${TAG#v}"
-ARCHIVE="mujo_${VER_NO_V}_linux_${ARCH}.tar.gz"
+ARCHIVE="mujo_${VER_NO_V}_${PLATFORM}_${ARCH}.tar.gz"
 BASE_URL="https://github.com/$REPO/releases/download/$TAG"
 
 TMPDIR="$(mktemp -d)"
@@ -90,6 +91,8 @@ fetch "$BASE_URL/checksums.txt" -o "$TMPDIR/checksums.txt"
 
 if command -v sha256sum >/dev/null 2>&1; then
   (cd "$TMPDIR" && grep "  $ARCHIVE\$" checksums.txt | sha256sum -c - >/dev/null)
+elif command -v shasum >/dev/null 2>&1; then
+  (cd "$TMPDIR" && grep "  $ARCHIVE\$" checksums.txt | shasum -a 256 -c - >/dev/null)
 else
   echo "Warning: sha256sum not found, skipping checksum verification." >&2
 fi

@@ -20,7 +20,7 @@ import (
 )
 
 func usage() {
-	fmt.Fprintf(os.Stderr, `mujo (pure-Go, CGO_ENABLED=0): unified OverlayFS/Btrfs + packed CAS CLI
+	fmt.Fprintf(os.Stderr, `mujo (pure-Go, CGO_ENABLED=0): unified APFS/OverlayFS/Btrfs + packed CAS CLI
 
 Core CAS subcommands:
   freeze    --upper <dir> --out <frozen_dir>
@@ -400,7 +400,7 @@ func main() {
 		branch := fs.String("branch", "", "new workspace branch")
 		wsDir := fs.String("ws", "", "workspace directory")
 		from := fs.String("from", "main", "base ref/branch")
-		deps := fs.String("deps", "", "optional shared immutable deps lowerdir")
+		deps := fs.String("deps", "", "optional immutable dependencies directory")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *branch == "" || *wsDir == "" {
 			usage()
@@ -410,8 +410,7 @@ func main() {
 		die(err)
 		baseCache := filepath.Join(*storeDir, "bases", commit)
 		if _, err := os.Stat(baseCache); os.IsNotExist(err) {
-			_, err := st.Restore(commit, baseCache, "")
-			die(err)
+			die(restoreBase(st, commit, baseCache))
 		}
 		lowers := []string{baseCache}
 		if *deps != "" {
@@ -420,12 +419,11 @@ func main() {
 		upper := filepath.Join(*wsDir, "upper")
 		work := filepath.Join(*wsDir, "work")
 		merged := filepath.Join(*wsDir, "merged")
-		ovl := &overlay.FuseOverlay{LowerDirs: lowers, UpperDir: upper, WorkDir: work, MergedDir: merged}
-		die(ovl.Mount())
 		meta := wsMeta{
 			Store: *storeDir, Branch: *branch, Parent: commit,
 			LowerDirs: lowers, UpperDir: upper, WorkDir: work, MergedDir: merged,
 		}
+		die(meta.fork())
 		mb, _ := json.Marshal(meta)
 		die(os.WriteFile(filepath.Join(*wsDir, "ws.json"), mb, 0o644))
 		emitJSON(map[string]any{"workspace": *wsDir, "merged": merged, "branch": *branch, "parent": commit})
@@ -474,7 +472,7 @@ func main() {
 			*branch = meta.Branch
 		}
 		frozen := filepath.Join(*wsDir, "frozen")
-		frep, err := overlay.Freeze(meta.UpperDir, frozen)
+		frep, err := meta.freeze(frozen)
 		die(err)
 		opts := cas.ExportOptions{
 			Store: *storeDir, Branch: *branch, Upper: frozen, Parent: meta.Parent,
@@ -510,7 +508,7 @@ func main() {
 		if err == nil {
 			var meta wsMeta
 			if json.Unmarshal(mb, &meta) == nil && meta.MergedDir != "" {
-				_ = (&overlay.FuseOverlay{MergedDir: meta.MergedDir}).Unmount()
+				die(meta.unmount())
 			}
 		}
 		die(os.RemoveAll(*wsDir))

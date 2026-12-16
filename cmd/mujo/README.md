@@ -16,10 +16,10 @@
   - `s3-push` (`--store`, `--branch`, `--endpoint`, `--bucket`, `--access-key`, `--secret-key`, `--sigv4`, `--pack-cache`, `--upload-workers`, `--pg-dsn`, `--parent`, `--encrypt-key-hex`) -> `[internal/objectcas:ObjectCASStore.Push]` and optional `[internal/pgstore:PGMetaStore.UpdateBranchHeadCAS]`
   - `s3-pull` (`--store`, `--branch`, `--endpoint`, `--bucket`, `--out`, `--access-key`, `--secret-key`, `--sigv4`, `--pack-cache`, `--file-cache`, `--file-cache-keep-mode`, `--readonly-base`, `--no-xattrs`, `--pg-dsn`, `--encrypt-key-hex`) -> `[internal/objectcas:ObjectCASStore.PullAndRestoreWithOptions]`
   - `init` (`--store`, `--src`, `--branch`) -> `[internal/cas:LocalCAS.Export]`
-  - `fork` (`--store`, `--branch`, `--ws`, `--from`, `--deps`) -> restores base into `<store>/bases/<commit>`, mounts `[internal/overlay:FuseOverlay]`, writes `<ws>/ws.json` (`[main.go:wsMeta]`)
+  - `fork` (`--store`, `--branch`, `--ws`, `--from`, `--deps`) -> restores base into `<store>/bases/<commit>`, mounts `[internal/overlay:FuseOverlay]` on Linux or clones the tree on APFS, writes `<ws>/ws.json` (`[main.go:wsMeta]`)
   - `exec` (`--ws`, `-- <cmd...>`) -> executes command in `meta.MergedDir`
-  - `commit` (`--store`, `--branch`, `--ws`, `--inline`, `--queued`, `--deltas`) -> freezes `upperdir` via `[internal/overlay:Freeze]` and exports via `LocalCAS.Export` or `QueuedExporter`
-  - `discard` (`--ws`) -> unmounts `meta.MergedDir` and removes `<ws>`
+  - `commit` (`--store`, `--branch`, `--ws`, `--inline`, `--queued`, `--deltas`) -> freezes the Linux upper layer or changed macOS paths and exports via `LocalCAS.Export` or `QueuedExporter`
+  - `discard` (`--ws`) -> unmounts `meta.MergedDir` on Linux and removes `<ws>`
   - `branches` (`--store`) -> `[internal/cas:LocalCAS.Branches]`
   - `verify` (`--a`, `--b`) -> `[internal/manifest:VerifyTrees]`
 - Helper functions: `[main.go:usage]`, `[main.go:emitJSON]`, `[main.go:die]`.

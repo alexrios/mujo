@@ -1,11 +1,11 @@
 ---
 name: mujo
-description: Run isolated, throwaway Linux copy-on-write workspaces for parallel coding agents with instant rollback/discard, 3-way auto-merge, and portable deduplicated checkpoints via the mujo CLI. Activate when an agent or subagent needs to fork a repo safely, run speculative builds/tests, discard failed attempts cleanly, merge disjoint edits, or sync checkpoints to S3 and PostgreSQL.
+description: Run isolated, throwaway Linux or macOS APFS copy-on-write workspaces for parallel coding agents with instant rollback/discard, 3-way auto-merge, and portable deduplicated checkpoints via the mujo CLI. Activate when an agent or subagent needs to fork a repo safely, run speculative builds/tests, discard failed attempts cleanly, merge disjoint edits, or sync checkpoints to S3 and PostgreSQL.
 ---
 
 # mujo
 
-`mujo` decouples fast copy-on-write workspace execution (`fuse-overlayfs`) from immutable content-addressed checkpoints. Every subcommand except `exec` prints a single JSON object to `stdout` and errors to `stderr` (`error: ...`).
+`mujo` decouples fast copy-on-write workspace execution (Linux `fuse-overlayfs` or macOS APFS clones) from immutable content-addressed checkpoints. Every subcommand except `exec` prints a single JSON object to `stdout` and errors to `stderr` (`error: ...`).
 
 ## 1. Locate or Build the Binary
 
@@ -73,7 +73,7 @@ mujo s3-pull --store ./store --branch main --endpoint "${S3_URL:-$MUJO_S3_URL}" 
 
 ## 5. Critical Guardrails
 
-- **Always `discard` workspaces**: `commit` snapshots `upperdir` but keeps `<ws>/merged` mounted. Always run `mujo discard --ws <dir>` after both failed and committed runs so no `fuse-overlayfs` mounts leak.
+- **Always `discard` workspaces**. The Agent runs `mujo discard --ws <dir>` after both failed and committed runs. On macOS, The Agent keeps store, workspace and dependencies on one APFS volume and stops writers before commit.
 - **Fail-first merges**: Always run `mujo merge --policy fail` first. On overlapping edits, it exits `1` and prints structured JSON (`merged: false`, `conflicts: [{path, reason}]`) to `stdout`; only re-run with `--policy ours` or `--policy theirs` after inspecting conflicts.
 - **Warm file cache**: Pass `--file-cache <dir> --readonly-base` to `restore` for O(1) hardlinked `0444` read-only lower trees. The first restore populates the cache (`file_cache_misses > 0`); subsequent restores hit it (`file_cache_hits > 0`). Add `--file-cache-keep-mode` when you need exact mode parity against a writable source tree with `verify`.
 - **Protect long reads from compaction**: Run `mujo pin --store <dir> --ref <commit> --id <id> --ttl <dur>` before `compact`. Expired pins are purged automatically by `compact`, allowing unreferenced packs to be reclaimed.
