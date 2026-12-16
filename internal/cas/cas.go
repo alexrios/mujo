@@ -1191,6 +1191,27 @@ func (s *LocalCAS) Export(opts ExportOptions) (*ExportReport, error) {
 	}, nil
 }
 
+func posixToFileMode(mode uint32) os.FileMode {
+	fm := os.FileMode(mode & 0o777)
+	if mode&0o4000 != 0 {
+		fm |= os.ModeSetuid
+	}
+	if mode&0o2000 != 0 {
+		fm |= os.ModeSetgid
+	}
+	if mode&0o1000 != 0 {
+		fm |= os.ModeSticky
+	}
+	return fm
+}
+
+func relPathDepth(rel string) int {
+	if rel == "" || rel == "." {
+		return 0
+	}
+	return strings.Count(strings.Trim(rel, "/"), "/") + 1
+}
+
 func (s *LocalCAS) Restore(ref, out, prefetchList string) (*RestoreReport, error) {
 	return s.RestoreWithOptions(RestoreOptions{
 		Ref:          ref,
@@ -1243,7 +1264,14 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 		extents  []DataExtent
 		xattrs   map[string]string
 	}
+	type dirRestore struct {
+		rel    string
+		dst    string
+		mode   uint32
+		xattrs map[string]string
+	}
 	dirBuckets := make(map[string][]regFile)
+	var dirRestores []dirRestore
 	var hardlinks [][2]string
 	neededDirs := map[string]struct{}{".": {}}
 	var totalRegFiles uint64
@@ -1259,13 +1287,20 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 		dst := filepath.Join(opts.Out, filepath.FromSlash(rel))
 		switch e.Type {
 		case "D":
-			if err := os.MkdirAll(dst, os.FileMode(e.Mode)); err != nil {
+			// Keep owner rwx while populating children without widening group/other bits.
+			initMode := os.FileMode((e.Mode & 0o777) | 0o700)
+			if err := os.MkdirAll(dst, initMode); err != nil {
 				return nil, err
 			}
-			_ = os.Chmod(dst, os.FileMode(e.Mode))
-			if !opts.NoXattrs && len(e.Xattrs) > 0 {
-				_ = WriteUserXattrs(dst, e.Xattrs)
+			if err := os.Chmod(dst, initMode); err != nil {
+				return nil, err
 			}
+			dirRestores = append(dirRestores, dirRestore{
+				rel:    rel,
+				dst:    dst,
+				mode:   e.Mode,
+				xattrs: e.Xattrs,
+			})
 			neededDirs[rel] = struct{}{}
 		case "L":
 			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -1522,6 +1557,24 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 		_ = os.Remove(dst)
 		if err := os.Link(src, dst); err != nil {
 			return nil, fmt.Errorf("hardlink %s -> %s: %w", src, dst, err)
+		}
+	}
+
+	// Apply directory xattrs and final modes deepest-first after all children exist.
+	sort.Slice(dirRestores, func(i, j int) bool {
+		di := relPathDepth(dirRestores[i].rel)
+		dj := relPathDepth(dirRestores[j].rel)
+		if di != dj {
+			return di > dj
+		}
+		return dirRestores[i].rel > dirRestores[j].rel
+	})
+	for _, d := range dirRestores {
+		if !opts.NoXattrs && len(d.xattrs) > 0 {
+			_ = WriteUserXattrs(d.dst, d.xattrs)
+		}
+		if err := os.Chmod(d.dst, posixToFileMode(d.mode)); err != nil {
+			return nil, fmt.Errorf("chmod %s: %w", d.dst, err)
 		}
 	}
 
