@@ -33,7 +33,7 @@ func runtimeDir(store string) (string, error) {
 	return root, nil
 }
 
-func (m *wsMeta) acquire(result map[string]any) error {
+func (m *wsMeta) acquire(result map[string]any, wake wakeFunc) error {
 	result["pool_hit"] = false
 	ws := filepath.Dir(m.MergedDir)
 	if err := os.MkdirAll(filepath.Dir(ws), 0755); err != nil {
@@ -50,7 +50,7 @@ func (m *wsMeta) acquire(result map[string]any) error {
 	}
 	// External dependencies can change independently of the parent digest.
 	if len(m.LowerDirs) != 1 {
-		kick(store)
+		wake.notify(store)
 		return m.fork()
 	}
 	if _, err := cas.ParseDigest(m.Parent); err != nil || m.Parent == "" {
@@ -74,11 +74,11 @@ func (m *wsMeta) acquire(result map[string]any) error {
 	} else if !os.IsExist(e) {
 		fmt.Fprintln(os.Stderr, "pool refill:", e)
 	}
-	kick(store)
+	wake.notify(store)
 	return nil
 }
 
-func discardWorkspace(ws string, result map[string]any) error {
+func discardWorkspace(ws string, result map[string]any, wake wakeFunc) error {
 	result["cleanup_pending"] = false
 	ws = filepath.Clean(ws)
 	info, err := os.Lstat(ws)
@@ -124,19 +124,24 @@ func discardWorkspace(ws string, result map[string]any) error {
 		if err != nil {
 			return fmt.Errorf("retire workspace: %w", err)
 		}
-		if !kick(store) {
+		if !wake.notify(store) {
 			return removeTree(trash)
 		}
 		result["cleanup_pending"] = true
 		return nil
 	}
-	kick(store)
+	wake.notify(store)
 	return removeTree(ws)
 }
 
 // No inherited pipes: callers waiting on CombinedOutput must not wait for
 // cleanup. The filesystem queue survives a worker crash or a machine restart.
-func kick(store string) bool {
+func (wake wakeFunc) notify(store string) bool {
+	if wake != nil {
+		wake(store)
+		return true
+	}
+
 	exe, err := os.Executable()
 	if err == nil {
 		cmd := exec.Command(exe, "_apfs-maintain", store)

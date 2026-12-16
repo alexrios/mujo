@@ -45,6 +45,7 @@ ObjectCAS (S3 + NVMe pack cache + optional PostgreSQL pgx/v5 metadata):
             [--no-xattrs] [--pg-dsn <dsn>] [--encrypt-key-hex <64-hex>]
 
 Workspace lifecycle subcommands:
+  serve     --stdio  (JSON Lines: fork, discard)
   init      --store <dir> --src <dir> [--branch main]
   fork      --store <dir> --branch <name> --ws <dir> [--from main] [--deps <dir>]
   exec      --ws <dir> -- <cmd...>
@@ -103,6 +104,11 @@ func main() {
 	args := os.Args[2:]
 
 	switch cmd {
+	case "serve":
+		if len(args) != 1 || args[0] != "--stdio" {
+			usage()
+		}
+		die(serve(os.Stdin, os.Stdout))
 	case "freeze":
 		fs := flag.NewFlagSet("freeze", flag.ExitOnError)
 		upper := fs.String("upper", "", "upperdir path")
@@ -409,28 +415,8 @@ func main() {
 		if *storeDir == "" || *branch == "" || *wsDir == "" {
 			usage()
 		}
-		st := cas.NewLocalCAS(*storeDir)
-		commit, err := st.ResolveRef(*from)
+		result, err := forkWorkspace(*storeDir, *branch, *wsDir, *from, *deps, nil)
 		die(err)
-		baseCache := filepath.Join(*storeDir, "bases", commit)
-		if _, err := os.Stat(baseCache); os.IsNotExist(err) {
-			die(restoreBase(st, commit, baseCache))
-		}
-		lowers := []string{baseCache}
-		if *deps != "" {
-			lowers = append(lowers, *deps)
-		}
-		upper := filepath.Join(*wsDir, "upper")
-		work := filepath.Join(*wsDir, "work")
-		merged := filepath.Join(*wsDir, "merged")
-		meta := wsMeta{
-			Store: *storeDir, Branch: *branch, Parent: commit,
-			LowerDirs: lowers, UpperDir: upper, WorkDir: work, MergedDir: merged,
-		}
-		result := map[string]any{"workspace": *wsDir, "merged": merged, "branch": *branch, "parent": commit}
-		die(meta.acquire(result))
-		mb, _ := json.Marshal(meta)
-		die(os.WriteFile(filepath.Join(*wsDir, "ws.json"), mb, 0o644))
 		emitJSON(result)
 
 	case "exec":
@@ -510,7 +496,7 @@ func main() {
 			usage()
 		}
 		result := map[string]any{"discarded": *wsDir}
-		die(discardWorkspace(*wsDir, result))
+		die(discardWorkspace(*wsDir, result, nil))
 		emitJSON(result)
 
 	case "branches":

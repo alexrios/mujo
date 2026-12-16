@@ -137,7 +137,7 @@ func TestPoolClaimAndDeferredDiscard(t *testing.T) {
 
 func TestDiscardRejectsUnmanagedDirectory(t *testing.T) {
 	dir := t.TempDir()
-	if err := discardWorkspace(dir, map[string]any{}); err == nil {
+	if err := discardWorkspace(dir, map[string]any{}, nil); err == nil {
 		t.Fatal("accepted directory without metadata")
 	}
 	if _, err := os.Stat(dir); err != nil {

@@ -1,0 +1,173 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+
+	"mujo/internal/cas"
+)
+
+// A nil wakeFunc keeps the standalone CLI's detached maintenance process.
+type wakeFunc func(store string)
+
+func forkWorkspace(store, branch, ws, from, deps string, wake wakeFunc) (map[string]any, error) {
+	st := cas.NewLocalCAS(store)
+	commit, err := st.ResolveRef(from)
+	if err != nil {
+		return nil, err
+	}
+	base := filepath.Join(store, "bases", commit)
+	if _, err = os.Stat(base); os.IsNotExist(err) {
+		if err = restoreBase(st, commit, base); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		return nil, err
+	}
+	lowers := []string{base}
+	if deps != "" {
+		lowers = append(lowers, deps)
+	}
+	meta := wsMeta{Store: store, Branch: branch, Parent: commit, LowerDirs: lowers,
+		UpperDir: filepath.Join(ws, "upper"), WorkDir: filepath.Join(ws, "work"), MergedDir: filepath.Join(ws, "merged")}
+	result := map[string]any{"workspace": ws, "merged": meta.MergedDir, "branch": branch, "parent": commit}
+	if err = meta.acquire(result, wake); err != nil {
+		return nil, err
+	}
+	mb, err := json.Marshal(meta)
+	if err != nil {
+		return nil, err
+	}
+	if err = os.WriteFile(filepath.Join(ws, "ws.json"), mb, 0644); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+type request struct {
+	ID     json.RawMessage `json:"id,omitempty"`
+	Op     string          `json:"op"`
+	Store  string          `json:"store"`
+	Branch string          `json:"branch"`
+	WS     string          `json:"ws"`
+	From   string          `json:"from"`
+	Deps   string          `json:"deps"`
+}
+
+func (r request) run(wake wakeFunc) (map[string]any, error) {
+	if r.WS == "" {
+		return nil, errors.New("ws is required")
+	}
+	switch r.Op {
+	case "fork":
+		if r.Store == "" || r.Branch == "" {
+			return nil, errors.New("store and branch are required")
+		}
+		if r.From == "" {
+			r.From = "main"
+		}
+		if !filepath.IsLocal(r.From) || !filepath.IsLocal(r.Branch) {
+			return nil, errors.New("invalid ref or branch")
+		}
+		if _, err := os.Lstat(r.WS); err == nil {
+			return nil, fmt.Errorf("workspace already exists: %s", r.WS)
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
+		return forkWorkspace(r.Store, r.Branch, r.WS, r.From, r.Deps, wake)
+	case "discard":
+		if r.Store != "" || r.Branch != "" || r.From != "" || r.Deps != "" {
+			return nil, errors.New("discard accepts only ws and id")
+		}
+		result := map[string]any{"discarded": r.WS}
+		if runtime.GOOS == "linux" {
+			// The legacy CLI permits removing an unmounted directory. Never do
+			// that for an unrecognized path received over the request stream.
+			data, err := os.ReadFile(filepath.Join(r.WS, "ws.json"))
+			var m wsMeta
+			if err != nil || json.Unmarshal(data, &m) != nil || m.MergedDir != filepath.Join(r.WS, "merged") || m.Parent == "" {
+				return nil, errors.New("not a mujo workspace")
+			}
+		}
+		if err := discardWorkspace(r.WS, result, wake); err != nil {
+			return nil, err
+		}
+		return result, nil
+	default:
+		return nil, fmt.Errorf("unsupported operation %q", r.Op)
+	}
+}
+
+// The on-disk queue is authoritative. Notifications are bounded, and
+// maintain uses the existing per-store lock shared with detached workers.
+func workers() (wakeFunc, func()) {
+	if runtime.GOOS != "darwin" {
+		return nil, func() {}
+	}
+	jobs := make(chan string, 16)
+	var group sync.WaitGroup
+	for range 2 {
+		group.Go(func() {
+			for store := range jobs {
+				if err := maintain(store); err != nil {
+					fmt.Fprintln(os.Stderr, "APFS maintenance:", err)
+				}
+			}
+		})
+	}
+	return func(store string) { jobs <- store }, func() { close(jobs); group.Wait() }
+}
+
+func serve(in io.Reader, out io.Writer) error {
+	wake, stop := workers()
+	defer stop()
+	enc := json.NewEncoder(out)
+	reader := bufio.NewReaderSize(in, 64<<10)
+	for {
+		line, prefix, err := reader.ReadLine()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var req request
+		var reply map[string]any
+		if prefix {
+			for prefix {
+				_, prefix, err = reader.ReadLine()
+				if err != nil && err != io.EOF {
+					return err
+				}
+			}
+			err = errors.New("request exceeds 64 KiB")
+		} else {
+			dec := json.NewDecoder(bytes.NewReader(line))
+			dec.DisallowUnknownFields()
+			err = dec.Decode(&req)
+			if err == nil && dec.Decode(new(any)) != io.EOF {
+				err = errors.New("expected one JSON object")
+			}
+			if err == nil {
+				reply, err = req.run(wake)
+			}
+		}
+		if err != nil {
+			reply = map[string]any{"error": err.Error()}
+		}
+		if req.ID != nil {
+			reply["id"] = req.ID
+		}
+		if err = enc.Encode(reply); err != nil {
+			return err
+		}
+	}
+}

@@ -10,7 +10,7 @@ import (
 	"mujo/internal/overlay"
 )
 
-func (m wsMeta) acquire(_ map[string]any) error {
+func (m wsMeta) acquire(_ map[string]any, _ wakeFunc) error {
 	return (&overlay.FuseOverlay{LowerDirs: m.LowerDirs, UpperDir: m.UpperDir, WorkDir: m.WorkDir, MergedDir: m.MergedDir}).Mount()
 }
 
@@ -27,7 +27,7 @@ func restoreBase(st *cas.LocalCAS, commit, path string) error {
 	return err
 }
 
-func discardWorkspace(ws string, _ map[string]any) error {
+func discardWorkspace(ws string, _ map[string]any, _ wakeFunc) error {
 	mb, err := os.ReadFile(filepath.Join(ws, "ws.json"))
 	if err == nil {
 		var meta wsMeta
