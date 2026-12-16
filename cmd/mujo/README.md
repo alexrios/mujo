@@ -9,7 +9,7 @@
 
 | Operation | Required fields | Optional fields | Successful response |
 |---|---|---|---|
-| `fork` | `op`, `store`, `branch`, `ws` | `id`, `from` (default `main`), `deps` | `workspace`, `merged`, `branch`, `parent`, plus `pool_hit` on macOS |
+| `fork` | `op`, `store`, `branch`, `ws` | `id`, `from` (default `main`), `deps`, `overlays` (array of directories, last wins) | `workspace`, `merged`, `branch`, `parent`, plus `pool_hit` on macOS |
 | `discard` | `op`, `ws` | `id` | `discarded`, plus `cleanup_pending` on macOS |
 
 The standalone CLI also accepts an empty directory for `fork --ws`. Use a dedicated directory. A successful `discard` removes the entire workspace. Keep `ws.json` in place and use the same paths for subsequent commands.
@@ -23,7 +23,7 @@ Close stdin to finish the session. EOF drains local worker notifications and wai
 ## Interface
 - Entrypoint `[main.go:main]` dispatches the following subcommands:
   - `freeze` (`--upper`, `--out`) -> `[internal/overlay:Freeze]`
-  - `export` (`--store`, `--branch`, `--base`, `--upper`, `--parent`, `--chunk-kb`, `--chunker`, `--compress`, `--deltas`, `--max-delta-chain`, `--file-cache`, `--file-cache-keep-mode`, `--no-xattrs`, `--encrypt-key-hex`) -> `[internal/cas:LocalCAS.Export]`
+  - `export` (`--store`, `--branch`, `--base`, `--upper`, `--parent`, `--chunk-kb`, `--chunker`, `--compress`, `--deltas`, `--max-delta-chain`, `--file-cache`, `--file-cache-keep-mode`, `--no-xattrs`, `--encrypt-key-hex`, `--exclude-file`) -> `[internal/cas:LocalCAS.Export]`
   - `restore` (`--store`, `--ref`, `--out`, `--prefetch-list`, `--file-cache`, `--file-cache-keep-mode`, `--readonly-base`, `--no-xattrs`, `--encrypt-key-hex`) -> `[internal/cas:LocalCAS.RestoreWithOptions]`
   - `merge` (`--store`, `--branch`, `--from`, `--policy`) -> `[internal/cas:LocalCAS.Merge]`
   - `compact` (`--store`, `--dead-threshold`, `--encrypt-key-hex`, `--pg-dsn`) -> `[internal/cas:LocalCAS.CompactWithOptions]` and optional `[internal/pgstore:PGMetaStore.PurgeExpiredPins]`
@@ -33,9 +33,9 @@ Close stdin to finish the session. EOF drains local worker notifications and wai
   - `s3-push` (`--store`, `--branch`, `--endpoint`, `--bucket`, `--access-key`, `--secret-key`, `--sigv4`, `--pack-cache`, `--upload-workers`, `--pg-dsn`, `--parent`, `--encrypt-key-hex`) -> `[internal/objectcas:ObjectCASStore.Push]` and optional `[internal/pgstore:PGMetaStore.UpdateBranchHeadCAS]`
   - `s3-pull` (`--store`, `--branch`, `--endpoint`, `--bucket`, `--out`, `--access-key`, `--secret-key`, `--sigv4`, `--pack-cache`, `--file-cache`, `--file-cache-keep-mode`, `--readonly-base`, `--no-xattrs`, `--pg-dsn`, `--encrypt-key-hex`) -> `[internal/objectcas:ObjectCASStore.PullAndRestoreWithOptions]`
   - `init` (`--store`, `--src`, `--branch`, `--lazy`) -> `LocalCAS.Export` by default or `LocalCAS.InitLazy` for a local CoW snapshot.
-  - `fork` (`--store`, `--branch`, `--ws`, `--from`, `--deps`) -> uses a lazy snapshot directly or restores a packed base into `<store>/bases/<commit>`, mounts `[internal/overlay:FuseOverlay]` on Linux or claims a single-use prepared tree on APFS with a synchronous clone on miss, writes `<ws>/ws.json` (`[main.go:wsMeta]`)
+  - `fork` (`--store`, `--branch`, `--ws`, `--from`, `--deps`, repeatable `--overlay`) -> uses a lazy snapshot directly or restores a packed base into `<store>/bases/<commit>`, mounts `[internal/overlay:FuseOverlay]` on Linux or claims a single-use prepared tree on APFS with a synchronous clone on miss, writes `<ws>/ws.json` (`[main.go:wsMeta]`)
   - `exec` (`--ws`, `-- <cmd...>`) -> runs the command in `meta.MergedDir` with inherited stdin, stdout and stderr. Returns the child exit code or `128 + signal` for signal termination.
-  - `commit` (`--store`, `--branch`, `--ws`, `--inline`, `--queued`, `--deltas`) -> freezes the Linux upper layer or changed macOS paths and exports via `LocalCAS.Export` or `QueuedExporter`
+  - `commit` (`--store`, `--branch`, `--ws`, `--inline`, `--queued`, `--deltas`, `--exclude-file`) -> freezes the Linux upper layer or changed macOS paths and exports via `LocalCAS.Export` or `QueuedExporter`
   - `discard` (`--ws`) -> unmounts and removes the workspace on Linux. On Darwin, retires it by rename and queues deletion when capacity allows
   - `branches` (`--store`) -> `[internal/cas:LocalCAS.Branches]`
   - `verify` (`--a`, `--b`) -> `[internal/manifest:VerifyTrees]`

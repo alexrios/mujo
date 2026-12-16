@@ -88,6 +88,23 @@ mujo verify  --a ./ws1/merged --b ./restored
 mujo discard --ws ./ws1
 ```
 
+#### External context layers
+
+Add instructions or reference material to a workspace without committing those paths. The last overlay wins. A layer can temporarily shadow a tracked file. Restoring the commit brings back the original file.
+
+```bash
+mujo fork --store ./store --branch experiment --ws ./ws2 \
+  --overlay ./team-context --overlay ./project-context
+mujo exec --ws ./ws2 -- cat AGENTS.md
+printf '%s\n' scratch.tmp build/cache > ./exclude.txt
+mujo commit --ws ./ws2 --exclude-file ./exclude.txt
+mujo discard --ws ./ws2
+```
+
+Keep the layer directories stable while the workspace is active. Linux mounts them as lower directories. macOS clones them into the workspace on the same APFS volume, with mode `0444` for regular files. Keep `<ws>/.mujo-ignore` intact. If this generated file is missing, commit fails. Shared directories allow changes to unrelated siblings.
+
+Use `--exclude-file` on `commit` or `export` to omit paths even if they were in the parent. Supply one literal, case-sensitive, relative path per line. Directories include all descendants. Filtering is path-based. Copies made under other names can still be committed. See [examples, benchmarks and limits](docs/overlay-layers.md).
+
 #### Deferred initialization
 
 For short-lived experiments on one APFS volume or a Linux filesystem with reflinks, use `mujo init --lazy --src ./repo --store ./store`. Keep the store outside the source and keep the source stable during initialization. If the filesystem cannot clone the tree, run the same command without `--lazy`.
