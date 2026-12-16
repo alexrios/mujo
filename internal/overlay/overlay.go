@@ -17,8 +17,6 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-
-	"mujo/internal/reflink"
 )
 
 const (
@@ -54,36 +52,6 @@ func isOpaqueDir(path string) bool {
 		}
 	}
 	return false
-}
-
-func tryReflinkOrCopy(src, dst string, mode os.FileMode) (reflinked bool, bytesCopied uint64, err error) {
-	sf, err := os.Open(src)
-	if err != nil {
-		return false, 0, err
-	}
-	defer sf.Close()
-
-	df, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode.Perm())
-	if err != nil {
-		return false, 0, err
-	}
-
-	if err := reflink.Clone(sf, df); err == nil {
-		_ = df.Close()
-		_ = os.Chmod(dst, mode.Perm())
-		return true, 0, nil
-	}
-
-	n, copyErr := io.Copy(df, sf)
-	closeErr := df.Close()
-	if copyErr != nil {
-		return false, 0, copyErr
-	}
-	if closeErr != nil {
-		return false, 0, closeErr
-	}
-	_ = os.Chmod(dst, mode.Perm())
-	return false, uint64(n), nil
 }
 
 type copyTask struct {
@@ -137,6 +105,11 @@ func FreezeWithExcludes(upper, out string, excludePaths map[string]struct{}) (*F
 		}
 		if err := os.MkdirAll(dstDir, 0o755); err != nil {
 			return nil, err
+		}
+		if runtime.GOOS == "darwin" && relDir != "" {
+			if err := copyUserXattrs(srcDir, dstDir); err != nil {
+				return nil, err
+			}
 		}
 		if di, err := os.Lstat(srcDir); err == nil {
 			dirModes = append(dirModes, dirModeTask{
@@ -209,6 +182,11 @@ func FreezeWithExcludes(upper, out string, excludePaths map[string]struct{}) (*F
 				if err := os.Symlink(target, dstPath); err != nil {
 					return nil, err
 				}
+				if runtime.GOOS == "darwin" {
+					if err := copyUserXattrs(srcPath, dstPath); err != nil {
+						return nil, err
+					}
+				}
 				symlinks++
 			} else if mode.IsRegular() {
 				if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
@@ -243,7 +221,7 @@ func FreezeWithExcludes(upper, out string, excludePaths map[string]struct{}) (*F
 		go func() {
 			defer wg.Done()
 			for task := range ch {
-				ref, n, err := tryReflinkOrCopy(task.src, task.dst, task.mode)
+				ref, n, err := CloneOrCopyFile(task.src, task.dst, task.mode)
 				if err != nil {
 					errOnce.Do(func() { firstErr = err })
 					return

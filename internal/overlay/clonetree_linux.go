@@ -3,7 +3,6 @@
 package overlay
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -67,67 +66,6 @@ func probeFICLONE(dir string) error {
 	return nil
 }
 
-func copyUserXattrsLinux(src, dst string) error {
-	sz, err := unix.Llistxattr(src, nil)
-	if err != nil {
-		if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENODATA) {
-			return nil
-		}
-		return fmt.Errorf("listxattr %s: %w", src, err)
-	}
-	if sz <= 0 {
-		return nil
-	}
-	buf := make([]byte, sz)
-	n, err := unix.Llistxattr(src, buf)
-	if err != nil {
-		if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENODATA) {
-			return nil
-		}
-		return fmt.Errorf("listxattr %s: %w", src, err)
-	}
-	if n <= 0 {
-		return nil
-	}
-	for _, rawName := range bytes.Split(buf[:n], []byte{0}) {
-		if len(rawName) == 0 {
-			continue
-		}
-		name := string(rawName)
-		if !strings.HasPrefix(name, "user.") || strings.HasPrefix(name, "user.overlay.") {
-			continue
-		}
-		vsz, err := unix.Lgetxattr(src, name, nil)
-		if err != nil {
-			if errors.Is(err, unix.ENODATA) || errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) {
-				continue
-			}
-			return fmt.Errorf("getxattr %s (%s): %w", src, name, err)
-		}
-		if vsz < 0 {
-			continue
-		}
-		vbuf := make([]byte, vsz)
-		if vsz > 0 {
-			vn, err := unix.Lgetxattr(src, name, vbuf)
-			if err != nil {
-				if errors.Is(err, unix.ENODATA) || errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) {
-					continue
-				}
-				return fmt.Errorf("getxattr %s (%s): %w", src, name, err)
-			}
-			vbuf = vbuf[:vn]
-		}
-		if err := unix.Lsetxattr(dst, name, vbuf, 0); err != nil {
-			if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) {
-				continue
-			}
-			return fmt.Errorf("setxattr %s (%s): %w", dst, name, err)
-		}
-	}
-	return nil
-}
-
 func posixModeBits(info os.FileInfo) uint32 {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		return uint32(st.Mode & 0o7777)
@@ -159,7 +97,7 @@ func cloneRegularFileCoW(src, dst string, modeBits uint32) error {
 		_ = os.Remove(dst)
 		return err
 	}
-	if err := copyUserXattrsLinux(src, dst); err != nil {
+	if err := copyUserXattrs(src, dst); err != nil {
 		return err
 	}
 	return unix.Chmod(dst, modeBits)
@@ -323,7 +261,7 @@ func cloneTree(srcClean, dstClean string, srcInfo os.FileInfo) error {
 		if err := os.Symlink(s.target, s.dst); err != nil {
 			return fmt.Errorf("clonetree symlink %s: %w", s.dst, err)
 		}
-		if err := copyUserXattrsLinux(s.src, s.dst); err != nil {
+		if err := copyUserXattrs(s.src, s.dst); err != nil {
 			return err
 		}
 	}
@@ -332,7 +270,7 @@ func cloneTree(srcClean, dstClean string, srcInfo os.FileInfo) error {
 		if err := unix.Mkfifo(p.dst, p.modeBits&0o777); err != nil {
 			return fmt.Errorf("clonetree mkfifo %s: %w", p.dst, err)
 		}
-		if err := copyUserXattrsLinux(p.src, p.dst); err != nil {
+		if err := copyUserXattrs(p.src, p.dst); err != nil {
 			return err
 		}
 		if err := unix.Chmod(p.dst, p.modeBits); err != nil {
@@ -362,7 +300,7 @@ func cloneTree(srcClean, dstClean string, srcInfo os.FileInfo) error {
 		return dirs[i].rel > dirs[j].rel
 	})
 	for _, d := range dirs {
-		if err := copyUserXattrsLinux(d.src, d.dst); err != nil {
+		if err := copyUserXattrs(d.src, d.dst); err != nil {
 			return err
 		}
 		if err := unix.Chmod(d.dst, d.modeBits); err != nil {
