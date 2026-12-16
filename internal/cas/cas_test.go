@@ -670,319 +670,327 @@ func TestRestoreReadOnlyAndPrivateDirectories(t *testing.T) {
 		len(cas.ReadUserXattrs(probe)) > 0
 
 	store := cas.NewLocalCAS(filepath.Join(td, "store"))
-	src := filepath.Join(td, "src")
+	var r1Commit string
+	t.Run("read-only tree with symlinks hardlinks and xattrs", func(t *testing.T) {
+		src := filepath.Join(td, "src")
 
-	roDir := filepath.Join(src, "rodir")
-	roChild := filepath.Join(roDir, "rochild")
-	subDir := filepath.Join(roDir, "sub")
-	deepDir := filepath.Join(subDir, "deep")
-	privDir := filepath.Join(src, "priv")
-	privRODir := filepath.Join(src, "priv_ro")
+		roDir := filepath.Join(src, "rodir")
+		roChild := filepath.Join(roDir, "rochild")
+		subDir := filepath.Join(roDir, "sub")
+		deepDir := filepath.Join(subDir, "deep")
+		privDir := filepath.Join(src, "priv")
+		privRODir := filepath.Join(src, "priv_ro")
 
-	for _, d := range []string{roChild, deepDir, privDir, privRODir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatalf("mkdir %s: %v", d, err)
+		for _, d := range []string{roChild, deepDir, privDir, privRODir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
 		}
-	}
 
-	topFile := filepath.Join(roDir, "top.txt")
-	childFile := filepath.Join(roChild, "child.txt")
-	deepFile := filepath.Join(deepDir, "deep.txt")
-	deepROFile := filepath.Join(deepDir, "readonly.txt")
-	secretFile := filepath.Join(privDir, "secret.txt")
-	lockedFile := filepath.Join(privRODir, "locked.txt")
+		topFile := filepath.Join(roDir, "top.txt")
+		childFile := filepath.Join(roChild, "child.txt")
+		deepFile := filepath.Join(deepDir, "deep.txt")
+		deepROFile := filepath.Join(deepDir, "readonly.txt")
+		secretFile := filepath.Join(privDir, "secret.txt")
+		lockedFile := filepath.Join(privRODir, "locked.txt")
 
-	if err := os.WriteFile(topFile, []byte("top-payload\n"), 0o644); err != nil {
-		t.Fatalf("write top.txt: %v", err)
-	}
-	if err := os.WriteFile(childFile, []byte("child-payload\n"), 0o644); err != nil {
-		t.Fatalf("write child.txt: %v", err)
-	}
-	if err := os.WriteFile(deepFile, []byte("deep-payload\n"), 0o644); err != nil {
-		t.Fatalf("write deep.txt: %v", err)
-	}
-	if err := os.WriteFile(deepROFile, []byte("ro-file-payload\n"), 0o444); err != nil {
-		t.Fatalf("write readonly.txt: %v", err)
-	}
-	if err := os.WriteFile(secretFile, []byte("secret-payload\n"), 0o600); err != nil {
-		t.Fatalf("write secret.txt: %v", err)
-	}
-	if err := os.WriteFile(lockedFile, []byte("locked-payload\n"), 0o400); err != nil {
-		t.Fatalf("write locked.txt: %v", err)
-	}
-	if err := os.Symlink("top.txt", filepath.Join(roDir, "link_top")); err != nil {
-		t.Fatalf("symlink link_top: %v", err)
-	}
-	if err := os.Symlink("deep.txt", filepath.Join(deepDir, "link_deep")); err != nil {
-		t.Fatalf("symlink link_deep: %v", err)
-	}
-	if err := os.Link(topFile, filepath.Join(deepDir, "hard_from_top.txt")); err != nil {
-		t.Fatalf("hardlink hard_from_top: %v", err)
-	}
-	if err := os.Link(deepFile, filepath.Join(deepDir, "hard_local.txt")); err != nil {
-		t.Fatalf("hardlink hard_local: %v", err)
-	}
+		if err := os.WriteFile(topFile, []byte("top-payload\n"), 0o644); err != nil {
+			t.Fatalf("write top.txt: %v", err)
+		}
+		if err := os.WriteFile(childFile, []byte("child-payload\n"), 0o644); err != nil {
+			t.Fatalf("write child.txt: %v", err)
+		}
+		if err := os.WriteFile(deepFile, []byte("deep-payload\n"), 0o644); err != nil {
+			t.Fatalf("write deep.txt: %v", err)
+		}
+		if err := os.WriteFile(deepROFile, []byte("ro-file-payload\n"), 0o444); err != nil {
+			t.Fatalf("write readonly.txt: %v", err)
+		}
+		if err := os.WriteFile(secretFile, []byte("secret-payload\n"), 0o600); err != nil {
+			t.Fatalf("write secret.txt: %v", err)
+		}
+		if err := os.WriteFile(lockedFile, []byte("locked-payload\n"), 0o400); err != nil {
+			t.Fatalf("write locked.txt: %v", err)
+		}
+		if err := os.Symlink("top.txt", filepath.Join(roDir, "link_top")); err != nil {
+			t.Fatalf("symlink link_top: %v", err)
+		}
+		if err := os.Symlink("deep.txt", filepath.Join(deepDir, "link_deep")); err != nil {
+			t.Fatalf("symlink link_deep: %v", err)
+		}
+		if err := os.Link(topFile, filepath.Join(deepDir, "hard_from_top.txt")); err != nil {
+			t.Fatalf("hardlink hard_from_top: %v", err)
+		}
+		if err := os.Link(deepFile, filepath.Join(deepDir, "hard_local.txt")); err != nil {
+			t.Fatalf("hardlink hard_local: %v", err)
+		}
 
-	if xattrSupported {
-		for path, kv := range map[string]map[string]string{
-			topFile:  {"user.topfile": "dG9w"},
-			deepFile: {"user.deepfile": "ZGVlcA=="},
-			roDir:    {"user.rodir": "cm9kaXI="},
-			deepDir:  {"user.rodeep": "cm9kZWVw"},
+		if xattrSupported {
+			for path, kv := range map[string]map[string]string{
+				topFile:  {"user.topfile": "dG9w"},
+				deepFile: {"user.deepfile": "ZGVlcA=="},
+				roDir:    {"user.rodir": "cm9kaXI="},
+				subDir:   {"user.rosub": "cm9zdWI="},
+				deepDir:  {"user.rodeep": "cm9kZWVw"},
+			} {
+				if err := cas.WriteUserXattrs(path, kv); err != nil {
+					t.Fatalf("set xattr on %s: %v", path, err)
+				}
+			}
+		}
+
+		for _, pair := range []struct {
+			path string
+			mode os.FileMode
+		}{
+			{deepDir, 0o555},
+			{roChild, 0o555},
+			{roDir, 0o555},
+			{privRODir, 0o500},
+			{privDir, 0o700},
 		} {
-			if err := cas.WriteUserXattrs(path, kv); err != nil {
-				t.Fatalf("set xattr on %s: %v", path, err)
+			if err := os.Chmod(pair.path, pair.mode); err != nil {
+				t.Fatalf("chmod %s: %v", pair.path, err)
 			}
 		}
-	}
 
-	for _, pair := range []struct {
-		path string
-		mode os.FileMode
-	}{
-		{deepDir, 0o555},
-		{roChild, 0o555},
-		{roDir, 0o555},
-		{privRODir, 0o500},
-		{privDir, 0o700},
-	} {
-		if err := os.Chmod(pair.path, pair.mode); err != nil {
-			t.Fatalf("chmod %s: %v", pair.path, err)
-		}
-	}
-
-	r1, err := store.Export(cas.ExportOptions{
-		Store: store.Dir, Branch: "main", Base: src, ChunkKB: 64, Compress: "zstd",
-	})
-	if err != nil {
-		t.Fatalf("export: %v", err)
-	}
-
-	out := filepath.Join(td, "out")
-	if _, err := store.RestoreWithOptions(cas.RestoreOptions{Ref: r1.Commit, Out: out}); err != nil {
-		t.Fatalf("restore: %v", err)
-	}
-
-	for rel, want := range map[string]string{
-		"rodir/top.txt":               "top-payload\n",
-		"rodir/rochild/child.txt":     "child-payload\n",
-		"rodir/sub/deep/deep.txt":     "deep-payload\n",
-		"rodir/sub/deep/readonly.txt": "ro-file-payload\n",
-		"priv/secret.txt":             "secret-payload\n",
-		"priv_ro/locked.txt":          "locked-payload\n",
-	} {
-		got, err := os.ReadFile(filepath.Join(out, filepath.FromSlash(rel)))
+		r1, err := store.Export(cas.ExportOptions{
+			Store: store.Dir, Branch: "main", Base: src, ChunkKB: 64, Compress: "zstd",
+		})
 		if err != nil {
-			t.Fatalf("read restored %s: %v", rel, err)
+			t.Fatalf("export: %v", err)
 		}
-		if string(got) != want {
-			t.Fatalf("%s content mismatch: got %q want %q", rel, got, want)
+		r1Commit = r1.Commit
+
+		out := filepath.Join(td, "out")
+		if _, err := store.RestoreWithOptions(cas.RestoreOptions{Ref: r1.Commit, Out: out}); err != nil {
+			t.Fatalf("restore: %v", err)
 		}
-	}
 
-	if target, err := os.Readlink(filepath.Join(out, "rodir/link_top")); err != nil || target != "top.txt" {
-		t.Fatalf("link_top mismatch: target=%q err=%v", target, err)
-	}
-	if target, err := os.Readlink(filepath.Join(out, "rodir/sub/deep/link_deep")); err != nil || target != "deep.txt" {
-		t.Fatalf("link_deep mismatch: target=%q err=%v", target, err)
-	}
-
-	topInfo, err := os.Lstat(filepath.Join(out, "rodir/top.txt"))
-	if err != nil {
-		t.Fatalf("lstat restored top.txt: %v", err)
-	}
-	hardTopInfo, err := os.Lstat(filepath.Join(out, "rodir/sub/deep/hard_from_top.txt"))
-	if err != nil {
-		t.Fatalf("lstat restored hard_from_top.txt: %v", err)
-	}
-	if topInfo.Sys().(*syscall.Stat_t).Ino != hardTopInfo.Sys().(*syscall.Stat_t).Ino {
-		t.Fatalf("cross-dir hardlink inode mismatch")
-	}
-
-	deepInfo, err := os.Lstat(filepath.Join(out, "rodir/sub/deep/deep.txt"))
-	if err != nil {
-		t.Fatalf("lstat restored deep.txt: %v", err)
-	}
-	hardLocalInfo, err := os.Lstat(filepath.Join(out, "rodir/sub/deep/hard_local.txt"))
-	if err != nil {
-		t.Fatalf("lstat restored hard_local.txt: %v", err)
-	}
-	if deepInfo.Sys().(*syscall.Stat_t).Ino != hardLocalInfo.Sys().(*syscall.Stat_t).Ino {
-		t.Fatalf("local hardlink inode mismatch")
-	}
-
-	if xattrSupported {
-		for rel, wantKey := range map[string][2]string{
-			"rodir":                   {"user.rodir", "cm9kaXI="},
-			"rodir/sub/deep":          {"user.rodeep", "cm9kZWVw"},
-			"rodir/top.txt":           {"user.topfile", "dG9w"},
-			"rodir/sub/deep/deep.txt": {"user.deepfile", "ZGVlcA=="},
+		for rel, want := range map[string]string{
+			"rodir/top.txt":               "top-payload\n",
+			"rodir/rochild/child.txt":     "child-payload\n",
+			"rodir/sub/deep/deep.txt":     "deep-payload\n",
+			"rodir/sub/deep/readonly.txt": "ro-file-payload\n",
+			"priv/secret.txt":             "secret-payload\n",
+			"priv_ro/locked.txt":          "locked-payload\n",
 		} {
-			gotX := cas.ReadUserXattrs(filepath.Join(out, filepath.FromSlash(rel)))
-			if gotX[wantKey[0]] != wantKey[1] {
-				t.Fatalf("xattr mismatch on %s: got %+v want %s=%s", rel, gotX, wantKey[0], wantKey[1])
+			got, err := os.ReadFile(filepath.Join(out, filepath.FromSlash(rel)))
+			if err != nil {
+				t.Fatalf("read restored %s: %v", rel, err)
+			}
+			if string(got) != want {
+				t.Fatalf("%s content mismatch: got %q want %q", rel, got, want)
 			}
 		}
-	}
 
-	for rel, wantMode := range map[string]os.FileMode{
-		"rodir":          0o555,
-		"rodir/rochild":  0o555,
-		"rodir/sub":      0o755,
-		"rodir/sub/deep": 0o555,
-		"priv":           0o700,
-		"priv_ro":        0o500,
-	} {
-		info, err := os.Lstat(filepath.Join(out, filepath.FromSlash(rel)))
+		if target, err := os.Readlink(filepath.Join(out, "rodir/link_top")); err != nil || target != "top.txt" {
+			t.Fatalf("link_top mismatch: target=%q err=%v", target, err)
+		}
+		if target, err := os.Readlink(filepath.Join(out, "rodir/sub/deep/link_deep")); err != nil || target != "deep.txt" {
+			t.Fatalf("link_deep mismatch: target=%q err=%v", target, err)
+		}
+
+		topInfo, err := os.Lstat(filepath.Join(out, "rodir/top.txt"))
 		if err != nil {
-			t.Fatalf("lstat %s: %v", rel, err)
+			t.Fatalf("lstat restored top.txt: %v", err)
 		}
-		if info.Mode().Perm() != wantMode {
-			t.Fatalf("mode mismatch on %s: got %04o want %04o", rel, info.Mode().Perm(), wantMode)
+		hardTopInfo, err := os.Lstat(filepath.Join(out, "rodir/sub/deep/hard_from_top.txt"))
+		if err != nil {
+			t.Fatalf("lstat restored hard_from_top.txt: %v", err)
 		}
-	}
+		if topInfo.Sys().(*syscall.Stat_t).Ino != hardTopInfo.Sys().(*syscall.Stat_t).Ino {
+			t.Fatalf("cross-dir hardlink inode mismatch")
+		}
 
-	// Verify 0700/0500 directories never widen group/other bits even if restore aborts mid-way
-	beforePacks := map[string]bool{}
-	packEnts, err := os.ReadDir(filepath.Join(store.Dir, "packs"))
-	if err != nil {
-		t.Fatalf("readdir packs: %v", err)
-	}
-	for _, de := range packEnts {
-		beforePacks[de.Name()] = true
-	}
-
-	srcFail := filepath.Join(td, "src_fail")
-	for _, d := range []struct {
-		path string
-		mode os.FileMode
-	}{
-		{filepath.Join(srcFail, "priv"), 0o700},
-		{filepath.Join(srcFail, "priv_ro"), 0o755},
-		{filepath.Join(srcFail, "z_fail"), 0o755},
-	} {
-		if err := os.MkdirAll(d.path, d.mode); err != nil {
-			t.Fatalf("mkdir %s: %v", d.path, err)
+		deepInfo, err := os.Lstat(filepath.Join(out, "rodir/sub/deep/deep.txt"))
+		if err != nil {
+			t.Fatalf("lstat restored deep.txt: %v", err)
 		}
-	}
-	for _, f := range []struct {
-		path string
-		data []byte
-		mode os.FileMode
-	}{
-		{filepath.Join(srcFail, "priv/secret.txt"), []byte("secret-payload\n"), 0o600},
-		{filepath.Join(srcFail, "priv_ro/locked.txt"), []byte("locked-payload\n"), 0o400},
-		{filepath.Join(srcFail, "z_fail/bad.bin"), bytes.Repeat([]byte("Z"), 4096), 0o644},
-	} {
-		if err := os.WriteFile(f.path, f.data, f.mode); err != nil {
-			t.Fatalf("write %s: %v", f.path, err)
+		hardLocalInfo, err := os.Lstat(filepath.Join(out, "rodir/sub/deep/hard_local.txt"))
+		if err != nil {
+			t.Fatalf("lstat restored hard_local.txt: %v", err)
 		}
-	}
-	if err := os.Chmod(filepath.Join(srcFail, "priv_ro"), 0o500); err != nil {
-		t.Fatalf("chmod srcFail priv_ro: %v", err)
-	}
+		if deepInfo.Sys().(*syscall.Stat_t).Ino != hardLocalInfo.Sys().(*syscall.Stat_t).Ino {
+			t.Fatalf("local hardlink inode mismatch")
+		}
 
-	r2, err := store.Export(cas.ExportOptions{
-		Store: store.Dir, Branch: "failmid", Base: srcFail, Parent: r1.Commit, ChunkKB: 64, Compress: "none",
+		if xattrSupported {
+			for rel, wantKey := range map[string][2]string{
+				"rodir":                   {"user.rodir", "cm9kaXI="},
+				"rodir/sub":               {"user.rosub", "cm9zdWI="},
+				"rodir/sub/deep":          {"user.rodeep", "cm9kZWVw"},
+				"rodir/top.txt":           {"user.topfile", "dG9w"},
+				"rodir/sub/deep/deep.txt": {"user.deepfile", "ZGVlcA=="},
+			} {
+				gotX := cas.ReadUserXattrs(filepath.Join(out, filepath.FromSlash(rel)))
+				if gotX[wantKey[0]] != wantKey[1] {
+					t.Fatalf("xattr mismatch on %s: got %+v want %s=%s", rel, gotX, wantKey[0], wantKey[1])
+				}
+			}
+		}
+
+		for rel, wantMode := range map[string]os.FileMode{
+			"rodir":          0o555,
+			"rodir/rochild":  0o555,
+			"rodir/sub":      0o755,
+			"rodir/sub/deep": 0o555,
+			"priv":           0o700,
+			"priv_ro":        0o500,
+		} {
+			info, err := os.Lstat(filepath.Join(out, filepath.FromSlash(rel)))
+			if err != nil {
+				t.Fatalf("lstat %s: %v", rel, err)
+			}
+			if info.Mode().Perm() != wantMode {
+				t.Fatalf("mode mismatch on %s: got %04o want %04o", rel, info.Mode().Perm(), wantMode)
+			}
+		}
 	})
-	if err != nil {
-		t.Fatalf("export r2: %v", err)
-	}
-	packEntsAfter, err := os.ReadDir(filepath.Join(store.Dir, "packs"))
-	if err != nil {
-		t.Fatalf("readdir packs after: %v", err)
-	}
-	removed := 0
-	for _, de := range packEntsAfter {
-		if !beforePacks[de.Name()] {
-			if err := os.Remove(filepath.Join(store.Dir, "packs", de.Name())); err != nil {
-				t.Fatalf("remove pack %s: %v", de.Name(), err)
-			}
-			removed++
-		}
-	}
-	if removed == 0 {
-		t.Fatalf("expected second export to write a new pack")
-	}
 
-	outAbort := filepath.Join(td, "out_abort")
-	if _, err := store.RestoreWithOptions(cas.RestoreOptions{Ref: r2.Commit, Out: outAbort}); err == nil {
-		t.Fatalf("expected mid-restore failure when pack is missing")
-	}
-	for _, rel := range []string{"priv", "priv_ro"} {
-		info, err := os.Lstat(filepath.Join(outAbort, rel))
+	t.Run("mid-restore abort preserves private permissions", func(t *testing.T) {
+		beforePacks := map[string]bool{}
+		packEnts, err := os.ReadDir(filepath.Join(store.Dir, "packs"))
 		if err != nil {
-			t.Fatalf("lstat aborted %s: %v", rel, err)
+			t.Fatalf("readdir packs: %v", err)
 		}
-		if info.Mode().Perm()&0o077 != 0 {
-			t.Fatalf("aborted %s widened permissions to group/other: %04o", rel, info.Mode().Perm())
+		for _, de := range packEnts {
+			beforePacks[de.Name()] = true
 		}
-	}
 
-	// Verify deepest-first order and special bits (sticky bit 01555 under non-exec 0600 parent)
-	specialCommit := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	specialMan := &cas.CommitManifest{
-		Entries: map[string]cas.ManifestEntry{
-			"noexec_parent": {
-				Type:   "D",
-				Mode:   0o600,
-				Xattrs: map[string]string{"user.np": "bnA="},
-			},
-			"noexec_parent/sticky_ro": {
-				Type:   "D",
-				Mode:   0o1555,
-				Xattrs: map[string]string{"user.sr": "c3I="},
-			},
-			"noexec_parent/sticky_ro/empty.txt": {
-				Type: "F",
-				Mode: 0o644,
-				Size: 0,
-			},
-		},
-	}
-	manBytes, err := cas.EncodeManifestMJCM(specialMan)
-	if err != nil {
-		t.Fatalf("encode special manifest: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(store.Dir, "manifests", specialCommit+".json"), manBytes, 0o644); err != nil {
-		t.Fatalf("write special manifest: %v", err)
-	}
+		srcFail := filepath.Join(td, "src_fail")
+		for _, d := range []struct {
+			path string
+			mode os.FileMode
+		}{
+			{filepath.Join(srcFail, "priv"), 0o700},
+			{filepath.Join(srcFail, "priv_ro"), 0o755},
+			{filepath.Join(srcFail, "z_fail"), 0o755},
+		} {
+			if err := os.MkdirAll(d.path, d.mode); err != nil {
+				t.Fatalf("mkdir %s: %v", d.path, err)
+			}
+		}
+		for _, f := range []struct {
+			path string
+			data []byte
+			mode os.FileMode
+		}{
+			{filepath.Join(srcFail, "priv/secret.txt"), []byte("secret-payload\n"), 0o600},
+			{filepath.Join(srcFail, "priv_ro/locked.txt"), []byte("locked-payload\n"), 0o400},
+			{filepath.Join(srcFail, "z_fail/bad.bin"), bytes.Repeat([]byte("Z"), 4096), 0o644},
+		} {
+			if err := os.WriteFile(f.path, f.data, f.mode); err != nil {
+				t.Fatalf("write %s: %v", f.path, err)
+			}
+		}
+		if err := os.Chmod(filepath.Join(srcFail, "priv_ro"), 0o500); err != nil {
+			t.Fatalf("chmod srcFail priv_ro: %v", err)
+		}
 
-	outSpecial := filepath.Join(td, "out_special")
-	if _, err := store.RestoreWithOptions(cas.RestoreOptions{Ref: specialCommit, Out: outSpecial}); err != nil {
-		t.Fatalf("restore special manifest: %v", err)
-	}
-	npPath := filepath.Join(outSpecial, "noexec_parent")
-	npInfo, err := os.Lstat(npPath)
-	if err != nil {
-		t.Fatalf("lstat noexec_parent: %v", err)
-	}
-	if npInfo.Mode().Perm() != 0o600 {
-		t.Fatalf("noexec_parent mode mismatch: got %04o want 0600", npInfo.Mode().Perm())
-	}
-	if xattrSupported {
-		if gotX := cas.ReadUserXattrs(npPath); gotX["user.np"] != "bnA=" {
-			t.Fatalf("noexec_parent xattr mismatch: %+v", gotX)
+		r2, err := store.Export(cas.ExportOptions{
+			Store: store.Dir, Branch: "failmid", Base: srcFail, Parent: r1Commit, ChunkKB: 64, Compress: "none",
+		})
+		if err != nil {
+			t.Fatalf("export r2: %v", err)
 		}
-	}
-	// Restore +x on parent so the test can inspect nested sticky_ro
-	if err := os.Chmod(npPath, 0o700); err != nil {
-		t.Fatalf("chmod noexec_parent for inspection: %v", err)
-	}
-	srPath := filepath.Join(npPath, "sticky_ro")
-	srInfo, err := os.Lstat(srPath)
-	if err != nil {
-		t.Fatalf("lstat sticky_ro: %v", err)
-	}
-	if srInfo.Mode().Perm() != 0o555 || srInfo.Mode()&os.ModeSticky == 0 {
-		t.Fatalf("sticky_ro mode mismatch: got %v (perm %04o), want sticky 0555", srInfo.Mode(), srInfo.Mode().Perm())
-	}
-	if xattrSupported {
-		if gotX := cas.ReadUserXattrs(srPath); gotX["user.sr"] != "c3I=" {
-			t.Fatalf("sticky_ro xattr mismatch: %+v", gotX)
+		packEntsAfter, err := os.ReadDir(filepath.Join(store.Dir, "packs"))
+		if err != nil {
+			t.Fatalf("readdir packs after: %v", err)
 		}
-	}
-	if empInfo, err := os.Lstat(filepath.Join(srPath, "empty.txt")); err != nil || empInfo.Size() != 0 {
-		t.Fatalf("empty.txt mismatch: info=%v err=%v", empInfo, err)
-	}
+		removed := 0
+		for _, de := range packEntsAfter {
+			if !beforePacks[de.Name()] {
+				if err := os.Remove(filepath.Join(store.Dir, "packs", de.Name())); err != nil {
+					t.Fatalf("remove pack %s: %v", de.Name(), err)
+				}
+				removed++
+			}
+		}
+		if removed == 0 {
+			t.Fatalf("expected second export to write a new pack")
+		}
+
+		outAbort := filepath.Join(td, "out_abort")
+		if _, err := store.RestoreWithOptions(cas.RestoreOptions{Ref: r2.Commit, Out: outAbort}); err == nil {
+			t.Fatalf("expected mid-restore failure when pack is missing")
+		}
+		for _, rel := range []string{"priv", "priv_ro"} {
+			info, err := os.Lstat(filepath.Join(outAbort, rel))
+			if err != nil {
+				t.Fatalf("lstat aborted %s: %v", rel, err)
+			}
+			if info.Mode().Perm()&0o077 != 0 {
+				t.Fatalf("aborted %s widened permissions to group/other: %04o", rel, info.Mode().Perm())
+			}
+		}
+	})
+
+	t.Run("deepest-first ordering and special mode bits", func(t *testing.T) {
+		specialCommit := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		specialMan := &cas.CommitManifest{
+			Entries: map[string]cas.ManifestEntry{
+				"noexec_parent": {
+					Type:   "D",
+					Mode:   0o600,
+					Xattrs: map[string]string{"user.np": "bnA="},
+				},
+				"noexec_parent/sticky_ro": {
+					Type:   "D",
+					Mode:   0o1555,
+					Xattrs: map[string]string{"user.sr": "c3I="},
+				},
+				"noexec_parent/sticky_ro/empty.txt": {
+					Type: "F",
+					Mode: 0o644,
+					Size: 0,
+				},
+			},
+		}
+		manBytes, err := cas.EncodeManifestMJCM(specialMan)
+		if err != nil {
+			t.Fatalf("encode special manifest: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(store.Dir, "manifests", specialCommit+".json"), manBytes, 0o644); err != nil {
+			t.Fatalf("write special manifest: %v", err)
+		}
+
+		outSpecial := filepath.Join(td, "out_special")
+		if _, err := store.RestoreWithOptions(cas.RestoreOptions{Ref: specialCommit, Out: outSpecial}); err != nil {
+			t.Fatalf("restore special manifest: %v", err)
+		}
+		npPath := filepath.Join(outSpecial, "noexec_parent")
+		npInfo, err := os.Lstat(npPath)
+		if err != nil {
+			t.Fatalf("lstat noexec_parent: %v", err)
+		}
+		if npInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("noexec_parent mode mismatch: got %04o want 0600", npInfo.Mode().Perm())
+		}
+		if xattrSupported {
+			if gotX := cas.ReadUserXattrs(npPath); gotX["user.np"] != "bnA=" {
+				t.Fatalf("noexec_parent xattr mismatch: %+v", gotX)
+			}
+		}
+		// Restore +x on parent so the test can inspect nested sticky_ro
+		if err := os.Chmod(npPath, 0o700); err != nil {
+			t.Fatalf("chmod noexec_parent for inspection: %v", err)
+		}
+		srPath := filepath.Join(npPath, "sticky_ro")
+		srInfo, err := os.Lstat(srPath)
+		if err != nil {
+			t.Fatalf("lstat sticky_ro: %v", err)
+		}
+		if srInfo.Mode().Perm() != 0o555 || srInfo.Mode()&os.ModeSticky == 0 {
+			t.Fatalf("sticky_ro mode mismatch: got %v (perm %04o), want sticky 0555", srInfo.Mode(), srInfo.Mode().Perm())
+		}
+		if xattrSupported {
+			if gotX := cas.ReadUserXattrs(srPath); gotX["user.sr"] != "c3I=" {
+				t.Fatalf("sticky_ro xattr mismatch: %+v", gotX)
+			}
+		}
+		if empInfo, err := os.Lstat(filepath.Join(srPath, "empty.txt")); err != nil || empInfo.Size() != 0 {
+			t.Fatalf("empty.txt mismatch: info=%v err=%v", empInfo, err)
+		}
+	})
 }

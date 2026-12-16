@@ -1295,12 +1295,16 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 			if err := os.Chmod(dst, initMode); err != nil {
 				return nil, err
 			}
-			dirRestores = append(dirRestores, dirRestore{
-				rel:    rel,
-				dst:    dst,
-				mode:   e.Mode,
-				xattrs: e.Xattrs,
-			})
+			if e.Mode != uint32(initMode) {
+				dirRestores = append(dirRestores, dirRestore{
+					rel:    rel,
+					dst:    dst,
+					mode:   e.Mode,
+					xattrs: e.Xattrs,
+				})
+			} else if !opts.NoXattrs && len(e.Xattrs) > 0 {
+				_ = WriteUserXattrs(dst, e.Xattrs)
+			}
 			neededDirs[rel] = struct{}{}
 		case "L":
 			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -1574,7 +1578,7 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 			_ = WriteUserXattrs(d.dst, d.xattrs)
 		}
 		if err := os.Chmod(d.dst, posixToFileMode(d.mode)); err != nil {
-			return nil, fmt.Errorf("chmod %s: %w", d.dst, err)
+			return nil, err
 		}
 	}
 
