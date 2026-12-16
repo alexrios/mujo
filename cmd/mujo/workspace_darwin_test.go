@@ -1,11 +1,14 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"golang.org/x/sys/unix"
 	"mujo/internal/cas"
+	"mujo/internal/overlay"
 )
 
 func TestAPFSIncrementalCheckpoint(t *testing.T) {
@@ -155,6 +158,68 @@ func TestDependencyRootAndCaseAliases(t *testing.T) {
 				}
 			} else if b, err := os.ReadFile(filepath.Join(m.MergedDir, "docs/sub/keep")); err != nil || string(b) != "shadow" {
 				t.Fatalf("case-sensitive entry: %q %v", b, err)
+			}
+		})
+	}
+}
+
+// Set MUJO_TEST_EXTERNAL_DIR to a writable directory on another volume.
+func TestExternalLayersAcrossVolumes(t *testing.T) {
+	volume := os.Getenv("MUJO_TEST_EXTERNAL_DIR")
+	if volume == "" {
+		t.Skip("requires a second volume")
+	}
+	root := t.TempDir()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ext, err := os.MkdirTemp(volume, "mujo-layer-*")
+	must(err)
+	defer os.RemoveAll(ext)
+	base := filepath.Join(root, "base")
+	must(os.Mkdir(base, 0755))
+	input := filepath.Join(ext, "external")
+	must(os.WriteFile(input, []byte("external"), 0644))
+	must(unix.Lsetxattr(input, "user.probe", []byte("attribute"), 0))
+	must(os.Chmod(input, 0555))
+	if err := overlay.CloneTree(ext, filepath.Join(root, "strict")); !errors.Is(err, overlay.ErrCoWUnsupported) {
+		t.Fatalf("strict clone: %v", err)
+	}
+	for _, kind := range []string{"deps", "overlay"} {
+		t.Run(kind, func(t *testing.T) {
+			merged := filepath.Join(root, kind, "merged")
+			m := wsMeta{MergedDir: merged, WorkDir: filepath.Join(root, kind, "work"), LowerDirs: []string{base}}
+			mode := os.FileMode(0555)
+			if kind == "deps" {
+				m.LowerDirs = append(m.LowerDirs, ext)
+			}
+			if err := m.fork(); err != nil {
+				t.Fatal(err)
+			}
+			if kind == "overlay" {
+				mode = 0444
+				var ignored []string
+				if err := mergeLayer(ext, merged, "", &ignored); err != nil {
+					t.Fatal(err)
+				}
+				if len(ignored) != 1 || ignored[0] != "external" {
+					t.Fatalf("ignore paths: %v", ignored)
+				}
+			}
+			output := filepath.Join(merged, "external")
+			b, err := os.ReadFile(output)
+			if err != nil || string(b) != "external" {
+				t.Fatalf("output %q: %v", b, err)
+			}
+			info, err := os.Stat(output)
+			if err != nil || info.Mode().Perm() != mode {
+				t.Fatalf("output mode %v: %v", info, err)
+			}
+			if cas.ReadUserXattrs(output)["user.probe"] != cas.ReadUserXattrs(input)["user.probe"] {
+				t.Fatal("lost xattr")
 			}
 		})
 	}

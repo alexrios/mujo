@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"golang.org/x/sys/unix"
 	"mujo/internal/overlay"
 )
 
@@ -119,10 +118,7 @@ func mergeLayer(src, dst, rel string, ignored *[]string) (err error) {
 				return err
 			}
 		case info.Mode().IsRegular():
-			if err = unix.Clonefile(from, to, unix.CLONE_NOFOLLOW); err != nil {
-				return err
-			}
-			if err = os.Chmod(to, 0444); err != nil {
+			if _, _, err = overlay.CloneOrCopyFile(from, to, 0444); err != nil {
 				return err
 			}
 		case info.Mode()&os.ModeSymlink != 0:

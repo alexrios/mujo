@@ -34,9 +34,12 @@ func fingerprint(info fs.FileInfo, dep bool) stamp {
 	return stamp{st.Ino, st.Ctimespec.Nano(), st.Mtimespec.Nano(), st.Size, info.Mode(), st.Nlink, dep}
 }
 
-type links map[[2]uint64]string
+type links struct {
+	anchors   map[[2]uint64]string
+	allowCopy bool
+}
 
-func (l links) clone(src, dst string, info fs.FileInfo) error {
+func (l *links) clone(src, dst string, info fs.FileInfo) error {
 	switch {
 	case info.IsDir():
 		if err := os.Mkdir(dst, 0700); err != nil {
@@ -56,10 +59,17 @@ func (l links) clone(src, dst string, info fs.FileInfo) error {
 		st := info.Sys().(*syscall.Stat_t)
 		if st.Nlink > 1 {
 			key := [2]uint64{uint64(st.Dev), st.Ino}
-			if anchor, ok := l[key]; ok {
+			if anchor, ok := l.anchors[key]; ok {
 				return os.Link(anchor, dst)
 			}
-			l[key] = dst
+			if l.anchors == nil {
+				l.anchors = make(map[[2]uint64]string)
+			}
+			l.anchors[key] = dst
+		}
+		if l.allowCopy {
+			_, _, err := overlay.CloneOrCopyFile(src, dst, info.Mode())
+			return err
 		}
 		if err := unix.Clonefile(src, dst, unix.CLONE_NOFOLLOW); err != nil {
 			return fmt.Errorf("clone %s to %s (requires the same APFS volume): %w", src, dst, err)
@@ -108,7 +118,7 @@ func (m wsMeta) fork() (err error) {
 			}
 			parents = make(map[string]string)
 		}
-		li := links{}
+		li := links{allowCopy: i > 0}
 		var workers errgroup.Group
 		workers.SetLimit(8)
 		err = filepath.WalkDir(root, func(src string, d fs.DirEntry, err error) error {
