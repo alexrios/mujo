@@ -566,24 +566,43 @@ func populateFileCache(cacheDir string, fileHash Digest, srcPath string, mode ui
 		targetMode = os.FileMode(mode & 0o777)
 	}
 	tmp := fmt.Sprintf("%s.tmp.%d.%d", dst, os.Getpid(), time.Now().UnixNano())
-	sf, err := os.Open(srcPath)
-	if err != nil {
+	if err := copyCacheFile(srcPath, tmp, unix.AT_FDCWD, tmp, uint32(targetMode)); err != nil {
 		return
 	}
-	df, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, targetMode)
-	if err != nil {
-		sf.Close()
-		return
-	}
-	if err := reflink.Clone(sf, df); err != nil {
-		_, _ = io.Copy(df, sf)
-	}
-	sf.Close()
-	_ = df.Close()
-	_ = os.Chmod(tmp, targetMode)
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = os.Remove(tmp)
 	}
+}
+
+// copyCacheFile prefers path cloning on APFS and descriptor cloning on
+// Linux. Only the file cache may fall back to a byte copy.
+func copyCacheFile(src, dst string, dirFD int, name string, mode uint32) error {
+	if cloneCachePath(src, dst, mode) {
+		return nil
+	}
+	sf, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer sf.Close()
+	fd, err := unix.Openat(dirFD, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, mode)
+	if err != nil {
+		return err
+	}
+	df := os.NewFile(uintptr(fd), dst)
+	if err = reflink.Clone(sf, df); err != nil {
+		_, err = io.Copy(df, sf)
+	}
+	if err == nil {
+		err = restoreFileMode(fd, mode)
+	}
+	if closeErr := df.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(dst)
+	}
+	return err
 }
 
 type walkedItem struct {
@@ -1447,32 +1466,11 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 								}
 							}
 							if !hitOK {
-								sf, err := os.Open(cached)
-								if err == nil {
-									var df *os.File
-									if hasDirFD {
-										fd, oerr := unix.Openat(dirFD, rf.baseName, unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC, rf.mode)
-										if oerr == nil {
-											df = os.NewFile(uintptr(fd), dst)
-										}
-									} else {
-										df, _ = os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(rf.mode))
-									}
-									if df != nil {
-										if err := reflink.Clone(sf, df); err != nil {
-											_, _ = io.Copy(df, sf)
-										}
-										modeErr := restoreFileMode(int(df.Fd()), rf.mode)
-										_ = df.Close()
-										if modeErr != nil {
-											_ = sf.Close()
-											errOnce.Do(func() { firstErr = fmt.Errorf("chmod %s: %w", dst, modeErr) })
-											return
-										}
-										hitOK = true
-									}
-									_ = sf.Close()
+								name := rf.baseName
+								if !hasDirFD {
+									dirFD, name = unix.AT_FDCWD, dst
 								}
+								hitOK = copyCacheFile(cached, dst, dirFD, name, rf.mode) == nil
 							}
 							if hitOK {
 								cacheHits.Add(1)

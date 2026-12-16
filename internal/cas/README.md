@@ -6,7 +6,7 @@
 ## Interface
 - **Store & Core Operations (`cas.go`)**:
   - `[cas.go:PackTargetBytes]` (`4 * 1024 * 1024` bytes), `[cas.go:LocalCAS]`, `[cas.go:NewLocalCAS]`.
-  - `[cas.go:LocalCAS.Export]` (`[cas.go:ExportOptions]`, `[cas.go:ExportReport]`): walks `--upper` (or `--base`), processes regular files across `runtime.GOMAXPROCS(0)` workers, writes new chunks into 4 MiB packs, updates `index.json`, writes `manifests/<commit>.json`, and atomically updates `refs/<branch>`.
+  - `[cas.go:LocalCAS.Export]` (`[cas.go:ExportOptions]`, `[cas.go:ExportReport]`): walks `--upper` (or `--base`), processes regular files with concurrency bounded by GOMAXPROCS and RLIMIT_NOFILE, writes new chunks into 4 MiB packs, updates `index.json`, writes `manifests/<commit>.json`, and atomically updates `refs/<branch>`.
   - `[cas.go:LocalCAS.Restore]` and `[cas.go:LocalCAS.RestoreWithOptions]` (`[cas.go:RestoreOptions]`, `[cas.go:RestoreReport]`): restores directories, symlinks, regular files (sharded by parent directory to avoid `ext4` `i_rwsem` contention), sparse extents, `user.*` xattrs, and hardlinks.
   - `[cas.go:LocalCAS.ResolveRef]`, `[cas.go:LocalCAS.Branches]`.
   - `[cas.go:LocalCAS.Pin]`, `[cas.go:LocalCAS.PinWithTTL]`, `[cas.go:LocalCAS.RenewPin]`, `[cas.go:LocalCAS.Unpin]` (`[cas.go:PinRecord]`): TTL lease pins (default `10m`) protecting live packfiles during compaction.
@@ -35,7 +35,8 @@
 - **Chunk integrity & bounded delta chains**: every restored chunk is verified against its 32-byte BLAKE3 digest in `[cas.go:LocalCAS.readChunkRawInto]`. Delta encoding is accepted only when `baseLoc.DeltaDepth < opts.MaxDeltaChain` (default `4`) and the encoded delta is strictly smaller than 85% of the standalone encoded chunk (`len(deltaSlice)*100 < len(chosenSlice)*85`). Reconstruction aborts if a chain exceeds 16 hops.
 - **Compaction safety**: `[cas.go:LocalCAS.CompactWithOptions]` collects all chunks reachable from every branch ref and every unexpired pin (including transitive `DeltaBase` chains), skips any pack listed in an active pin (`PacksPinnedSkipped`), writes the repacked pack and updated `index.json` before unlinking obsolete packfiles, and purges pins where `!pin.ExpiresAt.IsZero() && !pin.ExpiresAt.After(now)`.
 - **OverlayFS marker handling**: `[cas.go:walkTreeEntries]` interprets `overlay.WhiteoutsFile`, `overlay.OpaqueDirsFile`, `.wh..wh..opq`, `.wh.<name>`, and `0/0` character devices as deletions/opaque clears against `parentEntries`, and strips `user.overlay.*` xattrs.
-- **File cache safety**: `[cas.go:LocalCAS.RestoreWithOptions]` uses `FileCache` (`os.Link`/`unix.Linkat` when `ReadonlyBase` is true, or `FICLONE`/copy otherwise) only for dense regular files with no sparse extents and (unless `NoXattrs` is set) no xattrs.
+- Export and restore limit open parent directories and pack readers using the process descriptor limit. Uncached paths are opened directly.
+- **File cache safety**: `[cas.go:LocalCAS.RestoreWithOptions]` uses `FileCache` (`os.Link`/`unix.Linkat` when `ReadonlyBase` is true, otherwise APFS `clonefile` or Linux `FICLONE` with a byte-copy fallback) only for dense regular files with no sparse extents and (unless `NoXattrs` is set) no xattrs.
 
 ## Side Effects
 - Creates and mutates `<store>/{packs,manifests,refs,pins}/`, `<store>/index.json`, and `<store>/store.lock` on local disk.
