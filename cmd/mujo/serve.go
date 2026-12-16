@@ -20,6 +20,9 @@ import (
 type wakeFunc func(store string)
 
 func forkWorkspace(store, branch, ws, from, deps string, layers []string, wake wakeFunc) (map[string]any, error) {
+	if err := cas.ValidateBranch(branch); err != nil {
+		return nil, err
+	}
 	for i, layer := range layers {
 		if layer == "" {
 			return nil, errors.New("empty overlay path")

@@ -250,6 +250,9 @@ func (o *ObjectCASStore) markKnownPack(packID string) {
 }
 
 func (o *ObjectCASStore) Push(branch string) error {
+	if err := cas.ValidateBranch(branch); err != nil {
+		return err
+	}
 	commit, err := o.Local.ResolveRef(branch)
 	if err != nil {
 		return err
@@ -353,6 +356,9 @@ func (o *ObjectCASStore) PullAndRestore(branch, dest string) (*cas.RestoreReport
 }
 
 func (o *ObjectCASStore) PullAndRestoreWithOptions(branch string, restoreOpts cas.RestoreOptions) (*cas.RestoreReport, error) {
+	if err := cas.ValidateBranch(branch); err != nil {
+		return nil, err
+	}
 	for _, sub := range []string{"packs", "manifests", "refs", "pins"} {
 		if err := os.MkdirAll(filepath.Join(o.Local.Dir, sub), 0o755); err != nil {
 			return nil, err

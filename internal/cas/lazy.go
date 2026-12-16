@@ -69,6 +69,15 @@ func wsMarkerName(wsDir string) string {
 	return hex.EncodeToString(sum[:16]) + ".ws"
 }
 
+// ValidateBranch reserves staging names for new writes. Existing references
+// must remain readable and live until their owners migrate them.
+func ValidateBranch(branch string) error {
+	if !filepath.IsLocal(branch) || filepath.Clean(branch) != branch || branch == "." || strings.HasPrefix(branch, LazyRefPrefix) || strings.HasPrefix(filepath.Base(branch), ".tmp.") {
+		return fmt.Errorf("invalid branch %q", branch)
+	}
+	return nil
+}
+
 // walkRefFiles walks all published ref files under <store>/refs recursively
 // (supporting nested branch names such as "feature/a").
 func (s *LocalCAS) walkRefFiles(fn func(refPath, val string) error) error {
@@ -83,7 +92,7 @@ func (s *LocalCAS) walkRefFiles(fn func(refPath, val string) error) error {
 		if p == refsDir {
 			return nil
 		}
-		if d.IsDir() || strings.HasPrefix(d.Name(), ".tmp.") {
+		if d.IsDir() {
 			return nil
 		}
 		b, rerr := os.ReadFile(p)
@@ -93,7 +102,15 @@ func (s *LocalCAS) walkRefFiles(fn func(refPath, val string) error) error {
 			}
 			return rerr
 		}
-		return fn(p, strings.TrimSpace(string(b)))
+		value := strings.TrimSpace(string(b))
+		// Older versions accepted .tmp.* as published branch names. A complete
+		// staging file is indistinguishable, so conservatively retain its data.
+		if strings.HasPrefix(d.Name(), ".tmp.") && !IsLazyRef(value) {
+			if _, err := ParseDigest(value); value == "" || err != nil {
+				return nil
+			}
+		}
+		return fn(p, value)
 	})
 }
 
@@ -127,8 +144,8 @@ func (s *LocalCAS) InitLazy(src, branch string) (*LazyInitReport, error) {
 	if branch == "" {
 		branch = "main"
 	}
-	if !filepath.IsLocal(branch) || filepath.Clean(branch) != branch || branch == "." || strings.HasPrefix(branch, LazyRefPrefix) || strings.HasPrefix(filepath.Base(branch), ".tmp.") {
-		return nil, fmt.Errorf("invalid lazy branch %q", branch)
+	if err := ValidateBranch(branch); err != nil {
+		return nil, err
 	}
 	lazyRoot := filepath.Join(s.Dir, "lazy")
 

@@ -99,6 +99,9 @@ func entriesEqual(a, b ManifestEntry, aOk, bOk bool) bool {
 // Merge performs a deterministic 3-way tree auto-merge of fromRef into targetBranch.
 // policy: "fail" (default), "ours", or "theirs".
 func (s *LocalCAS) Merge(targetBranch, fromRef, policy string) (*MergeReport, error) {
+	if err := ValidateBranch(targetBranch); err != nil {
+		return nil, err
+	}
 	t0 := time.Now()
 	if policy == "" {
 		policy = "fail"

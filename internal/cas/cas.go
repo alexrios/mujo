@@ -790,6 +790,9 @@ func (r fdReader) Read(p []byte) (int, error) {
 }
 
 func (s *LocalCAS) Export(opts ExportOptions) (*ExportReport, error) {
+	if err := ValidateBranch(opts.Branch); err != nil {
+		return nil, err
+	}
 	lk, err := s.lock()
 	if err != nil {
 		return nil, err

@@ -378,3 +378,47 @@ func TestLazyForkRegistrationLifetime(t *testing.T) {
 		t.Fatalf("abandoned snapshot not collected: %+v %v", r, err)
 	}
 }
+
+func TestCompactPreservesLegacyTemporaryBranch(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	st := cas.NewLocalCAS(filepath.Join(root, "store"))
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.Mkdir(src, 0755))
+	must(os.WriteFile(filepath.Join(src, "file"), []byte("unique"), 0644))
+	const legacy = "nested/.tmp.trial"
+	rep, err := st.Export(cas.ExportOptions{Branch: "nested/main", Base: src})
+	must(err)
+	// Simulate a v0.2.4 store whose only reference uses the reserved prefix.
+	refs := filepath.Join(st.Dir, "refs")
+	must(os.Rename(filepath.Join(refs, "nested/main"), filepath.Join(refs, legacy)))
+	must(os.WriteFile(filepath.Join(refs, ".tmp.partial"), []byte("ab"), 0644))
+	branches, err := st.Branches()
+	must(err)
+	if len(branches) != 1 || branches[legacy] != rep.Commit {
+		t.Fatalf("branches: %v", branches)
+	}
+	_, err = st.Compact(0.5)
+	must(err)
+	out := filepath.Join(root, "out")
+	_, err = st.Restore(legacy, out, "")
+	must(err)
+	data, err := os.ReadFile(filepath.Join(out, "file"))
+	must(err)
+	if string(data) != "unique" {
+		t.Fatalf("restored %q", data)
+	}
+	for _, name := range []string{legacy, ".tmp.trial", "../escape", "lazy:invalid"} {
+		if _, err := st.Export(cas.ExportOptions{Branch: name, Base: src}); err == nil {
+			t.Fatalf("export accepted %q", name)
+		}
+		if _, err := st.Merge(name, legacy, "ours"); err == nil {
+			t.Fatalf("merge accepted %q", name)
+		}
+	}
+}
