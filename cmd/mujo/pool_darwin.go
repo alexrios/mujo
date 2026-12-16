@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -107,7 +108,7 @@ func discardWorkspace(ws string, result map[string]any) error {
 	}
 	root, err := runtimeDir(store)
 	if err != nil {
-		return os.RemoveAll(ws)
+		return removeTree(ws)
 	}
 	// Reserve one of four queue slots atomically. A sustained burst must
 	// eventually pay for deletion instead of consuming unbounded disk space.
@@ -124,13 +125,13 @@ func discardWorkspace(ws string, result map[string]any) error {
 			return fmt.Errorf("retire workspace: %w", err)
 		}
 		if !kick(store) {
-			return os.RemoveAll(trash)
+			return removeTree(trash)
 		}
 		result["cleanup_pending"] = true
 		return nil
 	}
 	kick(store)
-	return os.RemoveAll(ws)
+	return removeTree(ws)
 }
 
 // No inherited pipes: callers waiting on CombinedOutput must not wait for
@@ -202,7 +203,7 @@ func drain(store, root string) error {
 	for _, e := range entries {
 		name := e.Name()
 		if strings.HasPrefix(name, "trash-") || name == "building" {
-			if err = os.RemoveAll(filepath.Join(root, name)); err != nil && first == nil {
+			if err = removeTree(filepath.Join(root, name)); err != nil && first == nil {
 				first = err
 			}
 		}
@@ -242,7 +243,7 @@ func refill(store, root, parent string) error {
 			if err = os.Rename(old, retired); err != nil && !os.IsNotExist(err) {
 				return err
 			}
-			if err = os.RemoveAll(retired); err != nil {
+			if err = removeTree(retired); err != nil {
 				return err
 			}
 		}
@@ -253,4 +254,30 @@ func refill(store, root, parent string) error {
 		return err
 	}
 	return os.Rename(tmp, ready)
+}
+
+// Ordinary deletion avoids a metadata walk. A read-only build directory
+// can block unlinking its children, so retry within the retired tree only.
+func removeTree(path string) error {
+	if err := os.RemoveAll(path); !errors.Is(err, os.ErrPermission) {
+		return err
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	err = fs.WalkDir(root.FS(), ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return root.Chmod(name, 0700)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(path)
 }

@@ -183,3 +183,35 @@ func TestMaintenanceRotatesParentAndRecoversInterruptedWork(t *testing.T) {
 		}
 	}
 }
+
+func TestReapReadOnlySubtree(t *testing.T) {
+	store := t.TempDir()
+	root, err := runtimeDir(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "trash-0", "merged", "readonly")
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0700)
+	if err = os.WriteFile(filepath.Join(dir, "file"), []byte("content"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	external := t.TempDir()
+	if err = os.Symlink(external, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(dir, 0555); err != nil {
+		t.Fatal(err)
+	}
+	if err = maintain(store); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(filepath.Join(root, "trash-0")); !os.IsNotExist(err) {
+		t.Fatalf("queue slot not reclaimed: %v", err)
+	}
+	if _, err = os.Stat(external); err != nil {
+		t.Fatal(err)
+	}
+}

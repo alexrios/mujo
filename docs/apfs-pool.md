@@ -1,6 +1,6 @@
 # APFS pool and deferred deletion
 
-Measured 2026-12-16 on an Apple M4 running macOS 27.3 (APFS) and an x86-64 Linux host running kernel 7.0.0-30-generic (ext4, fuse-overlayfs). Go 1.27.5, CGO disabled. The baseline is `3b9394c`. Compare versions within each host. [Individual CLI measurements](apfs-pool-samples.csv) include process startup.
+Measured 2026-12-16 on an Apple M4 running macOS 27.3 (APFS) and an x86-64 Linux host running kernel 7.0.0-30-generic (ext4, fuse-overlayfs). Go 1.27.5, CGO disabled. The baseline is `3b9394c`. The pool build is `2104e33`, before the separate permission-error retry for read-only directories. Compare versions within each host. [Individual CLI measurements](apfs-pool-samples.csv) include process startup.
 
 ## Source trees
 
