@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -81,26 +80,14 @@ func (m *wsMeta) acquire(result map[string]any, wake wakeFunc) error {
 func discardWorkspace(ws string, result map[string]any, wake wakeFunc) error {
 	result["cleanup_pending"] = false
 	ws = filepath.Clean(ws)
-	info, err := os.Lstat(ws)
-	if os.IsNotExist(err) {
-		return nil
-	}
+	m, err := readWorkspace(ws)
 	if err != nil {
+		if os.IsNotExist(err) {
+			if _, statErr := os.Lstat(ws); os.IsNotExist(statErr) {
+				return nil
+			}
+		}
 		return err
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("expected workspace directory: %s", ws)
-	}
-	data, err := os.ReadFile(filepath.Join(ws, "ws.json"))
-	if err != nil {
-		return err
-	}
-	var m wsMeta
-	if err = json.Unmarshal(data, &m); err != nil {
-		return err
-	}
-	if m.Store == "" || m.Parent == "" || m.MergedDir == "" {
-		return fmt.Errorf("invalid workspace metadata")
 	}
 	store, err := filepath.Abs(m.Store)
 	if err != nil {

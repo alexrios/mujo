@@ -12,6 +12,8 @@
 | `fork` | `op`, `store`, `branch`, `ws` | `id`, `from` (default `main`), `deps` | `workspace`, `merged`, `branch`, `parent`, plus `pool_hit` on macOS |
 | `discard` | `op`, `ws` | `id` | `discarded`, plus `cleanup_pending` on macOS |
 
+The standalone CLI also accepts an empty directory for `fork --ws`. Use a dedicated directory. A successful `discard` removes the entire workspace. Keep `ws.json` in place and use the same paths for subsequent commands.
+
 Use an initialized store, a new workspace directory and the same paths for subsequent operations. Relative paths resolve against the service's working directory. Treat a response with `error` as a failed request. Unknown fields, malformed JSON, unsupported operations and ordinary filesystem errors leave the session open. Before retrying a request whose response was lost, inspect the workspace. IDs correlate replies and do not deduplicate operations.
 
 Darwin starts two persistent goroutines per session. They consume a bounded channel of 16 notifications and drain the same disk-backed queue as standalone commands. The store lock serializes maintenance within a store, including across processes. Distinct stores can progress concurrently. Under pressure a full channel blocks the sender, a pool miss clones synchronously and a full four-tree retirement queue falls back to inline removal. A successful deferred discard releases the path immediately. Errors from later cleanup are reported on stderr and in the store's `.apfs/last-error`.

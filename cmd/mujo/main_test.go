@@ -99,3 +99,43 @@ func waitMaintenance(t *testing.T, store string) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestCLIProtectsUnmanagedWorkspace(t *testing.T) {
+	root := t.TempDir()
+	bin := buildCLI(t, root)
+	src, store, ws := filepath.Join(root, "src"), filepath.Join(root, "store"), filepath.Join(root, "ws")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.Mkdir(src, 0755))
+	must(os.WriteFile(filepath.Join(src, "file"), []byte("base"), 0644))
+	if out, err := exec.Command(bin, "init", "--store", store, "--src", src).CombinedOutput(); err != nil {
+		t.Fatalf("init: %v %s", err, out)
+	}
+	must(os.MkdirAll(filepath.Join(ws, "frozen"), 0755))
+	original := filepath.Join(ws, "frozen", "original")
+	must(os.WriteFile(original, []byte("keep"), 0644))
+	reject := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command(bin, args...).CombinedOutput(); err == nil {
+			t.Fatalf("accepted %v: %s", args, out)
+		}
+		data, err := os.ReadFile(original)
+		if err != nil || string(data) != "keep" {
+			t.Fatalf("%v changed original: %q %v", args, data, err)
+		}
+	}
+	reject("fork", "--store", store, "--branch", "agent", "--ws", ws)
+	reject("discard", "--ws", ws)
+	must(os.WriteFile(filepath.Join(ws, "ws.json"), []byte("{}"), 0644))
+	reject("commit", "--ws", ws)
+	reject("discard", "--ws", ws)
+	empty, link := filepath.Join(root, "empty"), filepath.Join(root, "link")
+	must(os.Mkdir(empty, 0755))
+	must(checkForkPath(empty))
+	must(os.Symlink(empty, link))
+	reject("fork", "--store", store, "--branch", "agent", "--ws", link+"/")
+}

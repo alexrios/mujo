@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -81,6 +82,70 @@ type wsMeta struct {
 	UpperDir  string   `json:"upper_dir"`
 	WorkDir   string   `json:"work_dir"`
 	MergedDir string   `json:"merged_dir"`
+}
+
+func checkForkPath(ws string) error {
+	info, err := os.Lstat(filepath.Clean(ws))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("expected workspace directory: %s", ws)
+	}
+	dir, err := os.Open(ws)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if _, err := dir.Readdirnames(1); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("workspace is not empty: %s", ws)
+	}
+	return nil
+}
+
+func readWorkspace(ws string) (wsMeta, error) {
+	var m wsMeta
+	info, err := os.Lstat(filepath.Clean(ws))
+	if err != nil {
+		return m, err
+	}
+	if !info.IsDir() {
+		return m, fmt.Errorf("expected workspace directory: %s", ws)
+	}
+	path := filepath.Join(ws, "ws.json")
+	info, err = os.Lstat(path)
+	if err != nil {
+		return m, err
+	}
+	if !info.Mode().IsRegular() {
+		return m, fmt.Errorf("expected regular file: %s", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return m, err
+	}
+	if err := json.Unmarshal(data, &m); err != nil {
+		return m, err
+	}
+	root, err := filepath.Abs(ws)
+	if err != nil {
+		return m, err
+	}
+	if m.Store == "" || m.Parent == "" || m.Branch == "" {
+		return m, fmt.Errorf("invalid workspace metadata: %s", path)
+	}
+	for name, dir := range map[string]string{"merged": m.MergedDir, "upper": m.UpperDir, "work": m.WorkDir} {
+		if abs, err := filepath.Abs(dir); err != nil || dir == "" || abs != filepath.Join(root, name) {
+			return m, fmt.Errorf("invalid workspace %s directory: %s", name, dir)
+		}
+	}
+	return m, nil
 }
 
 func main() {
@@ -415,6 +480,7 @@ func main() {
 		if *storeDir == "" || *branch == "" || *wsDir == "" {
 			usage()
 		}
+		die(checkForkPath(*wsDir))
 		result, err := forkWorkspace(*storeDir, *branch, *wsDir, *from, *deps, nil)
 		die(err)
 		emitJSON(result)
@@ -430,10 +496,8 @@ func main() {
 		if rest[0] == "--" {
 			rest = rest[1:]
 		}
-		mb, err := os.ReadFile(filepath.Join(*wsDir, "ws.json"))
+		meta, err := readWorkspace(*wsDir)
 		die(err)
-		var meta wsMeta
-		die(json.Unmarshal(mb, &meta))
 		c := exec.Command(rest[0], rest[1:]...)
 		c.Dir = meta.MergedDir
 		c.Stdout = os.Stdout
@@ -452,10 +516,8 @@ func main() {
 		if *wsDir == "" {
 			usage()
 		}
-		mb, err := os.ReadFile(filepath.Join(*wsDir, "ws.json"))
+		meta, err := readWorkspace(*wsDir)
 		die(err)
-		var meta wsMeta
-		die(json.Unmarshal(mb, &meta))
 		if *storeDir == "" {
 			*storeDir = meta.Store
 		}

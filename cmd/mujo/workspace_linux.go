@@ -1,10 +1,8 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"mujo/internal/cas"
 	"mujo/internal/overlay"
@@ -28,14 +26,12 @@ func restoreBase(st *cas.LocalCAS, commit, path string) error {
 }
 
 func discardWorkspace(ws string, _ map[string]any, _ wakeFunc) error {
-	mb, err := os.ReadFile(filepath.Join(ws, "ws.json"))
-	if err == nil {
-		var meta wsMeta
-		if json.Unmarshal(mb, &meta) == nil && meta.MergedDir != "" {
-			if err := meta.unmount(); err != nil {
-				return err
-			}
-		}
+	meta, err := readWorkspace(ws)
+	if err != nil {
+		return err
+	}
+	if err := meta.unmount(); err != nil {
+		return err
 	}
 	return os.RemoveAll(ws)
 }

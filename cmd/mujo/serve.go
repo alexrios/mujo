@@ -88,15 +88,6 @@ func (r request) run(wake wakeFunc) (map[string]any, error) {
 			return nil, errors.New("discard accepts only ws and id")
 		}
 		result := map[string]any{"discarded": r.WS}
-		if runtime.GOOS == "linux" {
-			// The legacy CLI permits removing an unmounted directory. Never do
-			// that for an unrecognized path received over the request stream.
-			data, err := os.ReadFile(filepath.Join(r.WS, "ws.json"))
-			var m wsMeta
-			if err != nil || json.Unmarshal(data, &m) != nil || m.MergedDir != filepath.Join(r.WS, "merged") || m.Parent == "" {
-				return nil, errors.New("not a mujo workspace")
-			}
-		}
 		if err := discardWorkspace(r.WS, result, wake); err != nil {
 			return nil, err
 		}
