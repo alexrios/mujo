@@ -296,25 +296,3 @@ func (m wsMeta) freeze(out string) (*overlay.FreezeReport, error) {
 	rep.ElapsedMS = float64(time.Since(start)) / float64(time.Millisecond)
 	return rep, nil
 }
-
-// Concurrent forks must never see a partially restored tree.
-func restoreBase(st *cas.LocalCAS, commit, path string) error {
-	parent := filepath.Dir(path)
-	if err := os.MkdirAll(parent, 0755); err != nil {
-		return err
-	}
-	tmp, err := os.MkdirTemp(parent, ".restore-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(tmp)
-	if _, err = st.Restore(commit, tmp, ""); err != nil {
-		return err
-	}
-	if err = os.Rename(tmp, path); err != nil {
-		if fi, e := os.Stat(path); e == nil && fi.IsDir() {
-			return nil
-		}
-	}
-	return err
-}

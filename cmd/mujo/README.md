@@ -32,8 +32,8 @@ Close stdin to finish the session. EOF drains local worker notifications and wai
   - `unpin` (`--store`, `--id`, `--pg-dsn`) -> `[internal/cas:LocalCAS.Unpin]` and optional `[internal/pgstore:PGMetaStore.Unpin]`
   - `s3-push` (`--store`, `--branch`, `--endpoint`, `--bucket`, `--access-key`, `--secret-key`, `--sigv4`, `--pack-cache`, `--upload-workers`, `--pg-dsn`, `--parent`, `--encrypt-key-hex`) -> `[internal/objectcas:ObjectCASStore.Push]` and optional `[internal/pgstore:PGMetaStore.UpdateBranchHeadCAS]`
   - `s3-pull` (`--store`, `--branch`, `--endpoint`, `--bucket`, `--out`, `--access-key`, `--secret-key`, `--sigv4`, `--pack-cache`, `--file-cache`, `--file-cache-keep-mode`, `--readonly-base`, `--no-xattrs`, `--pg-dsn`, `--encrypt-key-hex`) -> `[internal/objectcas:ObjectCASStore.PullAndRestoreWithOptions]`
-  - `init` (`--store`, `--src`, `--branch`) -> `[internal/cas:LocalCAS.Export]`
-  - `fork` (`--store`, `--branch`, `--ws`, `--from`, `--deps`) -> restores base into `<store>/bases/<commit>`, mounts `[internal/overlay:FuseOverlay]` on Linux or claims a single-use prepared tree on APFS with a synchronous clone on miss, writes `<ws>/ws.json` (`[main.go:wsMeta]`)
+  - `init` (`--store`, `--src`, `--branch`, `--lazy`) -> `LocalCAS.Export` by default or `LocalCAS.InitLazy` for a local CoW snapshot.
+  - `fork` (`--store`, `--branch`, `--ws`, `--from`, `--deps`) -> uses a lazy snapshot directly or restores a packed base into `<store>/bases/<commit>`, mounts `[internal/overlay:FuseOverlay]` on Linux or claims a single-use prepared tree on APFS with a synchronous clone on miss, writes `<ws>/ws.json` (`[main.go:wsMeta]`)
   - `exec` (`--ws`, `-- <cmd...>`) -> runs the command in `meta.MergedDir` with inherited stdin, stdout and stderr. Returns the child exit code or `128 + signal` for signal termination.
   - `commit` (`--store`, `--branch`, `--ws`, `--inline`, `--queued`, `--deltas`) -> freezes the Linux upper layer or changed macOS paths and exports via `LocalCAS.Export` or `QueuedExporter`
   - `discard` (`--ws`) -> unmounts and removes the workspace on Linux. On Darwin, retires it by rename and queues deletion when capacity allows
@@ -45,7 +45,7 @@ Close stdin to finish the session. EOF drains local worker notifications and wai
 - Exit codes are fixed: `0` on success, `1` on runtime error, unresolved merge conflict (`merge --policy fail`), or tree mismatch (`verify`), and `2` on invalid CLI arguments or `-h`/`--help` (`[main.go:usage]`).
 - Every subcommand except `exec` prints a single JSON object to `stdout` on success; errors are written to `stderr` prefixed with `error: `.
 - `--encrypt-key-hex` falls back to the `MUJO_ENCRYPT_KEY` environment variable via `[internal/cas:ParseEncryptKeyHex]`.
-- `fork` caches restored base trees under `<store>/bases/<commit>` and records workspace mount paths in `<ws>/ws.json` (`[main.go:wsMeta]`).
+- `fork` publishes successfully restored bases by rename under `<store>/bases/<commit>` and records workspace mount paths in `<ws>/ws.json` (`[main.go:wsMeta]`).
 
 ## Side Effects
 - Spawns subprocesses (`fuse-overlayfs`, `fusermount3`, and user commands in `exec`).

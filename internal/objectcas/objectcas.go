@@ -254,6 +254,12 @@ func (o *ObjectCASStore) Push(branch string) error {
 	if err != nil {
 		return err
 	}
+	if cas.IsLazyRef(commit) {
+		commit, err = o.Local.PromoteLazy(branch, nil)
+		if err != nil {
+			return err
+		}
+	}
 	packEntries, err := os.ReadDir(filepath.Join(o.Local.Dir, "packs"))
 	if err != nil {
 		return err

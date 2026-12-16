@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 
-	"mujo/internal/cas"
 	"mujo/internal/overlay"
 )
 
@@ -18,11 +17,6 @@ func (m wsMeta) freeze(out string) (*overlay.FreezeReport, error) {
 
 func (m wsMeta) unmount() error {
 	return (&overlay.FuseOverlay{MergedDir: m.MergedDir}).Unmount()
-}
-
-func restoreBase(st *cas.LocalCAS, commit, path string) error {
-	_, err := st.Restore(commit, path, "")
-	return err
 }
 
 func discardWorkspace(ws string, _ map[string]any, _ wakeFunc) error {

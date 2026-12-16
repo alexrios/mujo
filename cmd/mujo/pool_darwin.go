@@ -48,6 +48,9 @@ func (m *wsMeta) acquire(result map[string]any, wake wakeFunc) error {
 		return err
 	}
 	m.Store = store
+	if cas.IsLazyRef(m.Parent) {
+		return m.fork()
+	}
 	root, err := runtimeDir(store)
 	if err != nil {
 		return m.fork()

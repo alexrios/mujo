@@ -49,7 +49,7 @@ ObjectCAS (S3 + NVMe pack cache + optional PostgreSQL pgx/v5 metadata):
 
 Workspace lifecycle subcommands:
   serve     --stdio  (JSON Lines: fork, discard)
-  init      --store <dir> --src <dir> [--branch main]
+  init      --store <dir> --src <dir> [--branch main] [--lazy]
   fork      --store <dir> --branch <name> --ws <dir> [--from main] [--deps <dir>]
   exec      --ws <dir> -- <cmd...>
   commit    --store <dir> --branch <name> --ws <dir> [--inline|--queued] [--deltas]
@@ -294,11 +294,15 @@ func main() {
 		if *storeDir == "" || *branch == "" || *endpoint == "" {
 			usage()
 		}
-		_, err := cas.ParseEncryptKeyHex(*encKeyHex)
+		encKey, err := cas.ParseEncryptKeyHex(*encKeyHex)
 		die(err)
 		s3c := objectcas.NewS3Client(*endpoint, *bucket, *ak, *sk, *sigv4)
 		ost := objectcas.NewObjectCASStoreWithCache(*storeDir, s3c, *packCache)
 		ost.UploadWorkers = *uploadWorkers
+		if refVal, rerr := ost.Local.ResolveRef(*branch); rerr == nil && cas.IsLazyRef(refVal) {
+			_, perr := ost.Local.PromoteLazy(*branch, encKey)
+			die(perr)
+		}
 		die(ost.Push(*branch))
 		if *pgDSN != "" {
 			ctx := context.Background()
@@ -307,8 +311,17 @@ func main() {
 			defer pg.Close()
 			commit, err := ost.Local.ResolveRef(*branch)
 			die(err)
+			if cas.IsLazyRef(commit) {
+				commit, err = ost.Local.PromoteLazy(*branch, encKey)
+				die(err)
+			}
+			expParent := *expectedParent
+			if cas.IsLazyRef(expParent) {
+				expParent, err = ost.Local.PromoteLazy(expParent, encKey)
+				die(err)
+			}
 			die(pg.RecordCommit(ctx, commit, nil, "manifests/"+commit+".json"))
-			die(pg.UpdateBranchHeadCAS(ctx, *branch, commit, *expectedParent))
+			die(pg.UpdateBranchHeadCAS(ctx, *branch, commit, expParent))
 		}
 		m := ost.Metrics()
 		metrics.RecordS3(rootCtx, m.S3Heads, m.S3Gets, m.S3Puts, m.CacheHits, m.CacheMisses)
@@ -457,9 +470,16 @@ func main() {
 		storeDir := fs.String("store", "", "store directory")
 		src := fs.String("src", "", "source tree directory")
 		branch := fs.String("branch", "main", "initial branch name")
+		lazy := fs.Bool("lazy", false, "create a CoW snapshot and defer packing until needed")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *src == "" {
 			usage()
+		}
+		if *lazy {
+			rep, err := cas.NewLocalCAS(*storeDir).InitLazy(*src, *branch)
+			die(err)
+			emitJSON(rep)
+			return
 		}
 		rep, err := cas.NewLocalCAS(*storeDir).Export(cas.ExportOptions{
 			Store:    *storeDir,
@@ -538,9 +558,12 @@ func main() {
 		frozen := filepath.Join(*wsDir, "frozen")
 		frep, err := meta.freeze(frozen)
 		die(err)
+		encKey, err := cas.ParseEncryptKeyHex("")
+		die(err)
 		opts := cas.ExportOptions{
 			Store: *storeDir, Branch: *branch, Upper: frozen, Parent: meta.Parent,
 			ChunkKB: 64, Compress: "zstd", Deltas: *deltas, MaxDeltaChain: 4,
+			EncryptKey: encKey,
 		}
 		st := cas.NewLocalCAS(*storeDir)
 		if *queued {

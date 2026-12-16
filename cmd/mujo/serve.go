@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"mujo/internal/cas"
+	"mujo/internal/overlay"
 )
 
 // A nil wakeFunc keeps the standalone CLI's detached maintenance process.
@@ -20,17 +21,27 @@ type wakeFunc func(store string)
 
 func forkWorkspace(store, branch, ws, from, deps string, wake wakeFunc) (map[string]any, error) {
 	st := cas.NewLocalCAS(store)
-	commit, err := st.ResolveRef(from)
+	commit, base, marker, err := st.ResolveForkBase(from, ws)
 	if err != nil {
 		return nil, err
 	}
-	base := filepath.Join(store, "bases", commit)
-	if _, err = os.Stat(base); os.IsNotExist(err) {
-		if err = restoreBase(st, commit, base); err != nil {
+	published := false
+	if marker != nil {
+		defer func() {
+			if !published {
+				_ = os.Remove(marker.Name())
+			}
+			_ = marker.Close()
+		}()
+	} else {
+		base = filepath.Join(store, "bases", commit)
+		if _, err = os.Stat(base); os.IsNotExist(err) {
+			if err = restoreBase(st, commit, base); err != nil {
+				return nil, err
+			}
+		} else if err != nil {
 			return nil, err
 		}
-	} else if err != nil {
-		return nil, err
 	}
 	lowers := []string{base}
 	if deps != "" {
@@ -49,6 +60,7 @@ func forkWorkspace(store, branch, ws, from, deps string, wake wakeFunc) (map[str
 	if err = os.WriteFile(filepath.Join(ws, "ws.json"), mb, 0644); err != nil {
 		return nil, err
 	}
+	published = true
 	return result, nil
 }
 
@@ -161,4 +173,30 @@ func serve(in io.Reader, out io.Writer) error {
 			return err
 		}
 	}
+}
+
+// Concurrent forks must never see a partially restored tree.
+func restoreBase(st *cas.LocalCAS, commit, path string) error {
+	parent := filepath.Dir(path)
+	if err := os.MkdirAll(parent, 0755); err != nil {
+		return err
+	}
+	tmp, err := os.MkdirTemp(parent, ".restore-")
+	if err != nil {
+		return err
+	}
+	defer overlay.RemoveAllForce(tmp)
+	key, err := cas.ParseEncryptKeyHex("")
+	if err != nil {
+		return err
+	}
+	if _, err = st.RestoreWithOptions(cas.RestoreOptions{Ref: commit, Out: tmp, EncryptKey: key}); err != nil {
+		return err
+	}
+	if err = os.Rename(tmp, path); err != nil {
+		if fi, e := os.Stat(path); e == nil && fi.IsDir() {
+			return nil
+		}
+	}
+	return err
 }
