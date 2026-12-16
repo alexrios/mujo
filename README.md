@@ -101,7 +101,7 @@ mujo commit --ws ./ws2 --exclude-file ./exclude.txt
 mujo discard --ws ./ws2
 ```
 
-Keep the layer directories stable while the workspace is active. Linux mounts them as lower directories. macOS clones them into the workspace on the same APFS volume, with mode `0444` for regular files. Keep `<ws>/.mujo-ignore` intact. If this generated file is missing, commit fails. Shared directories allow changes to unrelated siblings.
+Keep the layer directories stable while the workspace is active. Linux mounts them as lower directories. macOS clones regular files when possible and copies them when cloning is unavailable, including across volumes. Projected regular files have mode `0444`. Keep `<ws>/.mujo-ignore` intact. If this generated file is missing, commit fails. Shared directories allow changes to unrelated siblings.
 
 Use `--exclude-file` on `commit` or `export` to omit paths even if they were in the parent. Supply one literal, case-sensitive, relative path per line. Directories include all descendants. Filtering is path-based. Copies made under other names can still be committed. See [examples, benchmarks and limits](docs/overlay-layers.md).
 
@@ -164,7 +164,9 @@ After the fork response, use the returned `merged` path, finish writes and optio
 
 ### Native macOS workspaces
 
-Use the same CLI commands on macOS. Keep the store, workspace and optional `--deps` on one APFS volume. No FUSE, VM or privileged mount is required. The first fork clones each file using `clonefile(2)`. The base takes precedence over dependencies. Unchanged dependencies stay out of checkpoints. Changes to their private clones are included. Deleting a dependency does not remove it from the external dependency source.
+Use the same CLI commands on macOS. Keep the store and workspace on one APFS volume. External `--deps` and `--overlay` files can reside on another volume at the cost of copying their contents. The dependency root may be a symlink. On case-insensitive volumes shared directories use the base spelling. No FUSE, VM or privileged mount is required. The first fork clones each file using `clonefile(2)`. The base takes precedence over dependencies. Unchanged dependencies stay out of checkpoints. Changes to their private workspace files are included. Deleting a dependency does not remove it from the external dependency source.
+
+See the [integrity checks and cross-platform measurements](docs/integrity-apfs.md).
 
 Finish writes before committing. A commit scans the tree and compares inode, ctime, mtime, mode, size and link count with a local baseline. It clones changed files and records deletions for the existing CAS exporter. The scan is not an atomic volume snapshot. Transfer the store between hosts, keeping workspace metadata local. Only portable `user.*` extended attributes are checkpointed. Names reserved for overlay markers are unsupported. Use a case-sensitive volume for trees with case collisions.
 

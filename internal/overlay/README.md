@@ -12,7 +12,7 @@
 - Btrfs snapshots: `[overlay.go:IsBtrfsDir]`, `[overlay.go:BtrfsSubvol]` (`Snapshot`, `Delete`).
 
 ## Invariants
-- `[overlay.go:Freeze]` removes any existing `out` directory before writing, tries `unix.IoctlFileClone` (`FICLONE`) per regular file first, and falls back to parallel `io.Copy` across `runtime.GOMAXPROCS(0)` workers.
+- `Freeze` removes any existing `out` directory before writing. macOS tries `clonefile` first and preserves portable `user.*` attributes even on the byte-copy path. Linux tries `unix.IoctlFileClone` (`FICLONE`) per regular file first, and falls back to parallel `io.Copy` across `runtime.GOMAXPROCS(0)` workers.
 - `[overlay.go:Freeze]` preserves POSIX modes, symlinks, intra-upperdir hardlinks (keyed by `(dev, ino)`), `0/0` char-device and `.wh.<name>` whiteouts (recorded in `.mujo_whiteouts.json`), and opaque directories (`trusted.overlay.opaque`, `user.overlay.opaque`, or `.wh..wh..opq`, recorded in `.mujo_opaque.json`).
 - `[overlay.go:PersistentKernelOverlay]` serializes stdin/stdout line commands (`MOUNT`, `UMOUNT`, `RM`, `QUIT`) with an internal `sync.Mutex` so concurrent callers cannot interleave protocol frames.
 - `[overlay.go:IsBtrfsDir]` checks `unix.Statfs` for `0x9123683e` (`BTRFS_SUPER_MAGIC`).

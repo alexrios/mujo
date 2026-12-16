@@ -12,7 +12,7 @@
 | `fork` | `op`, `store`, `branch`, `ws` | `id`, `from` (default `main`), `deps`, `overlays` (array of directories, last wins) | `workspace`, `merged`, `branch`, `parent`, plus `pool_hit` on macOS |
 | `discard` | `op`, `ws` | `id` | `discarded`, plus `cleanup_pending` on macOS |
 
-The standalone CLI also accepts an empty directory for `fork --ws`. Use a dedicated directory. A successful `discard` removes the entire workspace. Keep `ws.json` in place and use the same paths for subsequent commands.
+The standalone CLI also accepts an empty directory for `fork --ws`. Use a dedicated directory. A successful `discard` removes the entire workspace. Keep `ws.json` and its workspace in place. New forks persist absolute paths, so subsequent commands can run from another working directory if `--ws` points to the original workspace. For older workspaces with relative metadata, finish from the original working directory.
 
 Use an initialized store, a new workspace directory and the same paths for subsequent operations. Relative paths resolve against the service's working directory. Treat a response with `error` as a failed request. Unknown fields, malformed JSON, unsupported operations and ordinary filesystem errors leave the session open. Before retrying a request whose response was lost, inspect the workspace. IDs correlate replies and do not deduplicate operations.
 

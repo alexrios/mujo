@@ -7,7 +7,7 @@
 - CLI and stdio forks use the lazy directory directly. On APFS they bypass the pool of prebuilt packed bases. The recursive clone preserves hardlink groups by reconnecting names within the snapshot.
 - Each fork exclusively registers its workspace under the store lock. It holds a file lock until publishing `ws.json`. A failed retry cannot replace another fork's registration. Compaction prunes abandoned registrations, including those left by a crashed process.
 - Commit, merge, restore, pin and S3 push promote the snapshot on demand under the store lock. Promotion creates a packed base and updates referring branches. The local snapshot is an ordinary directory. Pack encryption applies when packing data.
-- Compaction walks nested refs including dot-prefixed branches such as `.test`. The `.tmp.` filename prefix is reserved for unpublished refs. Compaction can reclaim unreferenced snapshots once the last workspace is gone.
+- Compaction walks nested refs including dot-prefixed branches such as `.test`. New branch names reserve the `.tmp.` prefix in the last path component. Compaction retains complete legacy refs with this prefix, including any indistinguishable completed staging files. See [legacy ref recovery](integrity-apfs.md#legacy-refs). Compaction can reclaim unreferenced snapshots once the last workspace is gone.
 - Promoted IDs are durable GC roots. Their original chunks and delta dependencies remain reachable after branch movement and snapshot cleanup. This can increase retained storage with repeated promotions. Packed forks publish their restored base by rename only after a successful restore.
 
 ## Measurements
