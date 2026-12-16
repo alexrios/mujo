@@ -43,11 +43,7 @@ func (m *wsMeta) acquire(result map[string]any, wake wakeFunc) error {
 	if err := os.MkdirAll(filepath.Dir(ws), 0755); err != nil {
 		return err
 	}
-	store, err := filepath.Abs(m.Store)
-	if err != nil {
-		return err
-	}
-	m.Store = store
+	store := m.Store
 	if cas.IsLazyRef(m.Parent) {
 		return m.fork()
 	}

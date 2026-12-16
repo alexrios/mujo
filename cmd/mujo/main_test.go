@@ -219,3 +219,57 @@ func TestLowDescriptorLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestRelativeWorkspaceFromAnotherDirectory(t *testing.T) {
+	if _, err := exec.LookPath("fuse-overlayfs"); runtime.GOOS == "linux" && err != nil {
+		t.Skip(err)
+	}
+	root := t.TempDir()
+	bin := buildCLI(t, root)
+	for _, name := range []string{"src", "other", "deps", "layer"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{"src/file", "layer/context", "deps/library"} {
+		if err := os.WriteFile(filepath.Join(root, file), []byte(file), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		cmd.Dir = filepath.Join(root, dir)
+		b, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %v %s", args, err, b)
+		}
+		return string(b)
+	}
+	run(".", "init", "--src", "src", "--store", "store")
+	run(".", "fork", "--ws", "ws", "--branch", "experiment", "--store", "store", "--deps", "deps", "--overlay", "layer")
+	defer func() {
+		if _, err := os.Stat(filepath.Join(root, "ws")); err == nil {
+			run(".", "discard", "--ws", "ws")
+		}
+		if runtime.GOOS == "darwin" {
+			waitMaintenance(t, filepath.Join(root, "store"))
+		}
+	}()
+	if got := run("other", "exec", "--ws", "../ws", "--", "cat", "file", "library", "context"); got != "src/filedeps/librarylayer/context" {
+		t.Fatalf("unexpected workspace contents %q", got)
+	}
+	meta, err := readWorkspace(filepath.Join(root, "ws"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range append(meta.LowerDirs, meta.Store, meta.IgnoreFile, meta.MergedDir, meta.UpperDir, meta.WorkDir) {
+		if !filepath.IsAbs(p) {
+			t.Fatalf("relative workspace metadata: %q", p)
+		}
+	}
+	run("other", "commit", "--ws", "../ws")
+	run("other", "restore", "--store", "../store", "--ref", "experiment", "--out", "out")
+	run("other", "verify", "--a", "../src", "--b", "out")
+	run("other", "discard", "--ws", "../ws")
+}

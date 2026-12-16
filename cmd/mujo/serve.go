@@ -23,6 +23,20 @@ func forkWorkspace(store, branch, ws, from, deps string, layers []string, wake w
 	if err := cas.ValidateBranch(branch); err != nil {
 		return nil, err
 	}
+	// Resolve paths at fork so later commands can run from another directory.
+	requestedWS := ws
+	var err error
+	if ws, err = filepath.Abs(ws); err != nil {
+		return nil, err
+	}
+	if store, err = filepath.Abs(store); err != nil {
+		return nil, err
+	}
+	if deps != "" {
+		if deps, err = filepath.Abs(deps); err != nil {
+			return nil, err
+		}
+	}
 	for i, layer := range layers {
 		if layer == "" {
 			return nil, errors.New("empty overlay path")
@@ -39,11 +53,7 @@ func forkWorkspace(store, branch, ws, from, deps string, layers []string, wake w
 			return nil, fmt.Errorf("expected overlay directory: %s", root)
 		}
 		// Reject recursive projection, including through aliases of a parent.
-		dir, err := filepath.Abs(ws)
-		if err != nil {
-			return nil, err
-		}
-		if _, err = overlay.CheckDestination(info, filepath.Join(dir, "merged")); err != nil {
+		if _, err = overlay.CheckDestination(info, filepath.Join(ws, "merged")); err != nil {
 			return nil, fmt.Errorf("overlay %s: %w", layer, err)
 		}
 		layers[i] = root
@@ -77,7 +87,7 @@ func forkWorkspace(store, branch, ws, from, deps string, layers []string, wake w
 	}
 	meta := wsMeta{Store: store, Branch: branch, Parent: commit, LowerDirs: lowers,
 		UpperDir: filepath.Join(ws, "upper"), WorkDir: filepath.Join(ws, "work"), MergedDir: filepath.Join(ws, "merged")}
-	result := map[string]any{"workspace": ws, "merged": meta.MergedDir, "branch": branch, "parent": commit}
+	result := map[string]any{"workspace": requestedWS, "merged": filepath.Join(requestedWS, "merged"), "branch": branch, "parent": commit}
 	paths, err := meta.acquireLayers(result, wake, layers)
 	if err != nil {
 		return nil, err
