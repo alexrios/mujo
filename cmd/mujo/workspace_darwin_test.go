@@ -112,3 +112,50 @@ func TestAPFSFailedForkCleansUp(t *testing.T) {
 		}
 	}
 }
+
+func TestDependencyRootAndCaseAliases(t *testing.T) {
+	root := t.TempDir()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := func(rel string) string { return filepath.Join(root, rel) }
+	must(os.MkdirAll(path("base/Docs/Sub"), 0755))
+	must(os.MkdirAll(path("deps/docs/sub"), 0755))
+	must(os.WriteFile(path("base/Docs/Sub/Keep"), []byte("base"), 0644))
+	must(os.WriteFile(path("deps/docs/sub/keep"), []byte("shadow"), 0644))
+	must(os.WriteFile(path("deps/docs/sub/asset"), []byte("dependency"), 0644))
+	must(os.Symlink("deps", path("alias")))
+	insensitive := isCaseInsensitiveFS(t, root)
+	for _, layer := range []string{"deps", "alias"} {
+		t.Run(layer, func(t *testing.T) {
+			m := wsMeta{MergedDir: path(layer + "-merged"), WorkDir: path(layer + "-work"), LowerDirs: []string{path("base"), path(layer)}}
+			if err := m.fork(); err != nil {
+				t.Fatal(err)
+			}
+			for name, want := range map[string]string{"Docs/Sub/Keep": "base", "docs/sub/asset": "dependency"} {
+				b, err := os.ReadFile(filepath.Join(m.MergedDir, name))
+				if err != nil || string(b) != want {
+					t.Fatalf("%s: %q %v", name, b, err)
+				}
+			}
+			out := path(layer + "-frozen")
+			if _, err := m.freeze(out, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(filepath.Join(out, "docs/sub/asset")); !os.IsNotExist(err) {
+				t.Fatalf("dependency leaked: %v", err)
+			}
+			if insensitive {
+				names, err := os.ReadDir(m.MergedDir)
+				if err != nil || len(names) != 1 || names[0].Name() != "Docs" {
+					t.Fatalf("lost original spelling: %v %v", names, err)
+				}
+			} else if b, err := os.ReadFile(filepath.Join(m.MergedDir, "docs/sub/keep")); err != nil || string(b) != "shadow" {
+				t.Fatalf("case-sensitive entry: %q %v", b, err)
+			}
+		})
+	}
+}

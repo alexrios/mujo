@@ -99,6 +99,15 @@ func (m wsMeta) fork() (err error) {
 	base := make(map[string]stamp)
 	var dirs []string
 	for i, root := range m.LowerDirs {
+		var parents map[string]string
+		if i > 0 {
+			// Follow the supplied root only. Symlinks inside the layer stay links.
+			root, err = filepath.EvalSymlinks(root)
+			if err != nil {
+				return err
+			}
+			parents = make(map[string]string)
+		}
 		li := links{}
 		var workers errgroup.Group
 		workers.SetLimit(8)
@@ -123,11 +132,34 @@ func (m wsMeta) fork() (err error) {
 			if err != nil {
 				return err
 			}
-			if prev, ok := base[rel]; ok {
-				if d.IsDir() && !prev.Mode.IsDir() {
-					return fs.SkipDir
+			if i > 0 {
+				// Ask the destination filesystem about aliases rather than folding
+				// names unconditionally. Descendants need the spelling used by freeze.
+				sourceRel := rel
+				rel = filepath.Join(parents[filepath.Dir(sourceRel)], d.Name())
+				if d.IsDir() {
+					parents[sourceRel] = rel
 				}
-				return nil
+				dst := filepath.Join(m.MergedDir, rel)
+				existing, e := os.Lstat(dst)
+				if e == nil {
+					if d.IsDir() {
+						if !existing.IsDir() {
+							return fs.SkipDir
+						}
+						if _, exact := base[rel]; !exact {
+							name, err := actualName(filepath.Dir(dst), d.Name(), existing)
+							if err != nil {
+								return err
+							}
+							parents[sourceRel] = filepath.Join(filepath.Dir(rel), name)
+						}
+					}
+					return nil
+				}
+				if !os.IsNotExist(e) {
+					return e
+				}
 			}
 			dst := filepath.Join(m.MergedDir, rel)
 			if info.Mode().IsRegular() && info.Sys().(*syscall.Stat_t).Nlink == 1 {
