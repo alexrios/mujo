@@ -27,7 +27,7 @@ func BackendByName(name string) (WorkspaceBackend, error) {
 }
 
 // FuseOverlay manages an unprivileged fuse-overlayfs workspace with optional
-// SharedDeps lower layers (lowerdir=base:deps).
+// read-only overlays above base and shared deps below (lowerdir=ovN:...:ov1:base[:deps]).
 type FuseOverlay struct {
 	LowerDirs []string
 	UpperDir  string
@@ -40,13 +40,24 @@ func (*FuseOverlay) Name() string {
 }
 
 func (f *FuseOverlay) Mount() error {
+	if len(f.LowerDirs) == 0 {
+		return fmt.Errorf("fuse-overlayfs requires at least one lowerdir")
+	}
 	for _, d := range []string{f.UpperDir, f.WorkDir, f.MergedDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return err
 		}
 	}
-	lowerOpt := strings.Join(f.LowerDirs, ":")
-	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lowerOpt, f.UpperDir, f.WorkDir)
+	escapedLowers := make([]string, len(f.LowerDirs))
+	for i, d := range f.LowerDirs {
+		escapedLowers[i] = EscapeLowerDirOpt(d)
+	}
+	lowerOpt := strings.Join(escapedLowers, ":")
+	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s",
+		lowerOpt,
+		EscapeLowerDirOpt(f.UpperDir),
+		EscapeLowerDirOpt(f.WorkDir),
+	)
 	cmd := exec.Command("fuse-overlayfs", "-o", opts, f.MergedDir)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("fuse-overlayfs mount failed: %w: %s", err, strings.TrimSpace(string(out)))
@@ -63,10 +74,28 @@ func (f *FuseOverlay) Unmount() error {
 }
 
 func (f *FuseOverlay) Create(spec ForkSpec) (WorkspaceMeta, error) {
-	lowers := []string{spec.Base}
-	if spec.Deps != "" {
-		lowers = append(lowers, spec.Deps)
+	overlayAbs := make([]string, 0, len(spec.Overlays))
+	for _, ov := range spec.Overlays {
+		if ov == "" {
+			continue
+		}
+		abs, err := filepath.Abs(ov)
+		if err != nil {
+			return WorkspaceMeta{}, err
+		}
+		overlayAbs = append(overlayAbs, abs)
 	}
+
+	var ignorePaths []string
+	if len(overlayAbs) > 0 {
+		var err error
+		ignorePaths, err = CollectOverlayIgnorePaths(spec.Base, spec.Deps, overlayAbs)
+		if err != nil {
+			return WorkspaceMeta{}, err
+		}
+	}
+
+	lowers := BuildLowerDirs(spec.Base, spec.Deps, overlayAbs)
 	upper := filepath.Join(spec.WsDir, "upper")
 	work := filepath.Join(spec.WsDir, "work")
 	merged := filepath.Join(spec.WsDir, "merged")
@@ -79,18 +108,29 @@ func (f *FuseOverlay) Create(spec ForkSpec) (WorkspaceMeta, error) {
 	if err := ovl.Mount(); err != nil {
 		return WorkspaceMeta{}, err
 	}
+
+	var ignoreFile string
+	if len(overlayAbs) > 0 {
+		ignoreFile = filepath.Join(spec.WsDir, IgnoreFileName)
+		if err := WriteIgnoreFile(ignoreFile, ignorePaths); err != nil {
+			_ = ovl.Unmount()
+			return WorkspaceMeta{}, err
+		}
+	}
+
 	return WorkspaceMeta{
-		Backend:   f.Name(),
-		WsDir:     spec.WsDir,
-		LowerDirs: lowers,
-		UpperDir:  upper,
-		WorkDir:   work,
-		MergedDir: merged,
+		Backend:    f.Name(),
+		WsDir:      spec.WsDir,
+		LowerDirs:  lowers,
+		UpperDir:   upper,
+		WorkDir:    work,
+		MergedDir:  merged,
+		IgnoreFile: ignoreFile,
 	}, nil
 }
 
-func (*FuseOverlay) Freeze(meta WorkspaceMeta, out string) (*FreezeReport, error) {
-	return Freeze(meta.UpperDir, out)
+func (*FuseOverlay) Freeze(meta WorkspaceMeta, out string, excludes map[string]struct{}) (*FreezeReport, error) {
+	return FreezeWithExcludes(meta.UpperDir, out, excludes)
 }
 
 func (*FuseOverlay) Discard(meta WorkspaceMeta) error {

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -46,9 +47,9 @@ ObjectCAS (S3 + NVMe pack cache + optional PostgreSQL pgx/v5 metadata):
 
 Workspace lifecycle subcommands:
   init      --store <dir> --src <dir> [--branch main] [--lazy]
-  fork      --store <dir> --branch <name> --ws <dir> [--from main] [--deps <dir>]
+  fork      --store <dir> --branch <name> --ws <dir> [--from main] [--deps <dir>] [--overlay <dir> ...]
   exec      --ws <dir> -- <cmd...>
-  commit    --store <dir> --branch <name> --ws <dir> [--inline|--queued] [--deltas]
+  commit    --store <dir> --branch <name> --ws <dir> [--exclude-file <path>] [--inline|--queued] [--deltas]
   discard   --ws <dir>
   branches  --store <dir>
   verify    --a <dir> --b <dir>
@@ -72,6 +73,20 @@ func die(err error) {
 	}
 }
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(v string) error {
+	if v == "" {
+		return fmt.Errorf("empty value not allowed")
+	}
+	*s = append(*s, v)
+	return nil
+}
+
 type wsMeta struct {
 	Backend     string   `json:"backend,omitempty"`
 	Store       string   `json:"store"`
@@ -82,6 +97,7 @@ type wsMeta struct {
 	UpperDir    string   `json:"upper_dir"`
 	WorkDir     string   `json:"work_dir"`
 	MergedDir   string   `json:"merged_dir"`
+	IgnoreFile  string   `json:"ignore_file,omitempty"`
 	CloneTimeNS int64    `json:"clone_time_ns,omitempty"`
 }
 
@@ -94,8 +110,47 @@ func (m wsMeta) toOverlayMeta(wsDir string) overlay.WorkspaceMeta {
 		UpperDir:    m.UpperDir,
 		WorkDir:     m.WorkDir,
 		MergedDir:   m.MergedDir,
+		IgnoreFile:  m.IgnoreFile,
 		CloneTimeNS: m.CloneTimeNS,
 	}
+}
+
+func loadCommitExcludes(wsDir string, meta wsMeta, excludeFile string) (ignoreExcludes, explicitExcludes, allExcludes map[string]struct{}, err error) {
+	if meta.IgnoreFile != "" {
+		ignoreExcludes, err = overlay.LoadIgnoreFile(meta.IgnoreFile)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("read ignore file %s: %w", meta.IgnoreFile, err)
+		}
+	} else {
+		legacyIgnore := filepath.Join(wsDir, overlay.IgnoreFileName)
+		if ig, lerr := overlay.LoadIgnoreFile(legacyIgnore); lerr == nil {
+			ignoreExcludes = ig
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return nil, nil, nil, fmt.Errorf("read ignore file %s: %w", legacyIgnore, lerr)
+		}
+	}
+	if excludeFile != "" {
+		explicitExcludes, err = overlay.LoadIgnoreFile(excludeFile)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("read exclude file %s: %w", excludeFile, err)
+		}
+	}
+	if len(ignoreExcludes) > 0 || len(explicitExcludes) > 0 {
+		allExcludes = make(map[string]struct{}, len(ignoreExcludes)+len(explicitExcludes))
+		for k := range ignoreExcludes {
+			allExcludes[k] = struct{}{}
+		}
+		for k := range explicitExcludes {
+			allExcludes[k] = struct{}{}
+		}
+	}
+	if len(ignoreExcludes) == 0 {
+		ignoreExcludes = nil
+	}
+	if len(explicitExcludes) == 0 {
+		explicitExcludes = nil
+	}
+	return ignoreExcludes, explicitExcludes, allExcludes, nil
 }
 
 func main() {
@@ -143,12 +198,18 @@ func main() {
 		fileCacheKeepMode := fs.Bool("file-cache-keep-mode", false, "preserve file mode in --file-cache instead of 0444")
 		noXattrs := fs.Bool("no-xattrs", false, "skip user.* xattr capture for pure source repos")
 		encKeyHex := fs.String("encrypt-key-hex", "", "optional 64-hex AES-256-GCM key (or MUJO_ENCRYPT_KEY)")
+		excludeFile := fs.String("exclude-file", "", "optional newline-delimited POSIX relative paths to exclude")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *branch == "" {
 			usage()
 		}
 		encKey, err := cas.ParseEncryptKeyHex(*encKeyHex)
 		die(err)
+		var excludePaths map[string]struct{}
+		if *excludeFile != "" {
+			excludePaths, err = overlay.LoadIgnoreFile(*excludeFile)
+			die(err)
+		}
 		rep, err := cas.NewLocalCAS(*storeDir).Export(cas.ExportOptions{
 			Store:             *storeDir,
 			Branch:            *branch,
@@ -164,6 +225,7 @@ func main() {
 			FileCacheKeepMode: *fileCacheKeepMode,
 			NoXattrs:          *noXattrs,
 			EncryptKey:        encKey,
+			ExcludePaths:      excludePaths,
 		})
 		die(err)
 		emitJSON(rep)
@@ -437,6 +499,8 @@ func main() {
 		wsDir := fs.String("ws", "", "workspace directory")
 		from := fs.String("from", "main", "base ref/branch")
 		deps := fs.String("deps", "", "optional shared immutable deps lowerdir")
+		var overlays stringSliceFlag
+		fs.Var(&overlays, "overlay", "optional read-only overlay directory layered above base (repeatable)")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *branch == "" || *wsDir == "" {
 			usage()
@@ -462,9 +526,10 @@ func main() {
 		}
 		backend := overlay.DefaultBackend()
 		wmeta, err := backend.Create(overlay.ForkSpec{
-			Base:  baseCache,
-			Deps:  *deps,
-			WsDir: *wsDir,
+			Base:     baseCache,
+			Deps:     *deps,
+			Overlays: overlays,
+			WsDir:    *wsDir,
 		})
 		if err != nil {
 			if isLazy {
@@ -477,7 +542,8 @@ func main() {
 		meta := wsMeta{
 			Backend: wmeta.Backend, Store: *storeDir, Branch: *branch, Parent: commit,
 			BaseDir: wmeta.BaseDir, LowerDirs: wmeta.LowerDirs, UpperDir: wmeta.UpperDir,
-			WorkDir: wmeta.WorkDir, MergedDir: wmeta.MergedDir, CloneTimeNS: wmeta.CloneTimeNS,
+			WorkDir: wmeta.WorkDir, MergedDir: wmeta.MergedDir, IgnoreFile: wmeta.IgnoreFile,
+			CloneTimeNS: wmeta.CloneTimeNS,
 		}
 		mb, _ := json.Marshal(meta)
 		if err := os.WriteFile(filepath.Join(*wsDir, "ws.json"), mb, 0o644); err != nil {
@@ -516,6 +582,7 @@ func main() {
 		storeDir := fs.String("store", "", "store directory")
 		branch := fs.String("branch", "", "branch name")
 		wsDir := fs.String("ws", "", "workspace directory")
+		excludeFile := fs.String("exclude-file", "", "optional newline-delimited POSIX relative paths to exclude")
 		inline := fs.Bool("inline", true, "synchronous inline commit")
 		queued := fs.Bool("queued", false, "queued async commit over frozen generation")
 		deltas := fs.Bool("deltas", false, "enable bounded XOR delta encoding")
@@ -533,16 +600,29 @@ func main() {
 		if *branch == "" {
 			*branch = meta.Branch
 		}
+		_, explicitExcludes, allExcludes, err := loadCommitExcludes(*wsDir, meta, *excludeFile)
+		die(err)
 		backend, err := overlay.BackendByName(meta.Backend)
 		die(err)
-		frozen := filepath.Join(*wsDir, "frozen")
-		frep, err := backend.Freeze(meta.toOverlayMeta(*wsDir), frozen)
+		frozen, err := os.MkdirTemp(*wsDir, ".frozen-*")
 		die(err)
+		cleanupFrozen := func() { _ = overlay.RemoveAllForce(frozen) }
+		frep, err := backend.Freeze(meta.toOverlayMeta(*wsDir), frozen, allExcludes)
+		if err != nil {
+			cleanupFrozen()
+			die(err)
+		}
 		encKey, err := cas.ParseEncryptKeyHex("")
-		die(err)
+		if err != nil {
+			cleanupFrozen()
+			die(err)
+		}
+		// Pass only explicit --exclude-file to Upper Export so an overlay that
+		// shadows an existing L1 file never deletes the inherited L1 entry.
 		opts := cas.ExportOptions{
 			Store: *storeDir, Branch: *branch, Upper: frozen, Parent: meta.Parent,
-			ChunkKB: 64, Compress: "zstd", Deltas: *deltas, MaxDeltaChain: 4,
+			ExcludePaths: explicitExcludes,
+			ChunkKB:      64, Compress: "zstd", Deltas: *deltas, MaxDeltaChain: 4,
 			EncryptKey: encKey,
 		}
 		st := cas.NewLocalCAS(*storeDir)
@@ -551,6 +631,7 @@ func main() {
 			ch, enqMS := q.Enqueue(opts)
 			res := <-ch
 			q.Close()
+			cleanupFrozen()
 			die(res.Err)
 			emitJSON(map[string]any{
 				"mode": "queued", "freeze_ms": frep.ElapsedMS, "enqueue_ms": enqMS, "export": res.Report,
@@ -558,6 +639,7 @@ func main() {
 		} else {
 			_ = inline
 			rep, err := st.Export(opts)
+			cleanupFrozen()
 			die(err)
 			emitJSON(map[string]any{
 				"mode": "inline", "freeze_ms": frep.ElapsedMS, "export": rep,

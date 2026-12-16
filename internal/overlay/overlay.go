@@ -51,8 +51,7 @@ func isOpaqueDir(path string) bool {
 			return true
 		}
 	}
-	_, err := os.Lstat(filepath.Join(path, ".wh..wh..opq"))
-	return err == nil
+	return false
 }
 
 type copyTask struct {
@@ -61,12 +60,25 @@ type copyTask struct {
 	mode os.FileMode
 }
 
-// Freeze creates an immutable snapshot of upperdir at out, trying ioctl(FICLONE)
-// first and falling back to parallel copy on ext4. Preserves hardlinks, symlinks,
+type dirModeTask struct {
+	rel  string
+	dst  string
+	mode os.FileMode
+}
+
+// Freeze creates an immutable snapshot of upperdir at out, trying reflink/clonefile
+// first and falling back to parallel copy. Preserves hardlinks, symlinks,
 // POSIX modes, whiteouts (0/0 char devs and .wh.*), and opaque-dir markers.
 func Freeze(upper, out string) (*FreezeReport, error) {
+	return FreezeWithExcludes(upper, out, nil)
+}
+
+// FreezeWithExcludes creates an immutable snapshot of upperdir at out while
+// skipping any path (or descendant) listed in excludePaths.
+func FreezeWithExcludes(upper, out string, excludePaths map[string]struct{}) (*FreezeReport, error) {
 	t0 := time.Now()
-	if err := os.RemoveAll(out); err != nil {
+	excludes := normalizeExcludePaths(excludePaths)
+	if err := RemoveAllForce(out); err != nil {
 		return nil, fmt.Errorf("remove existing out: %w", err)
 	}
 	if err := os.MkdirAll(out, 0o755); err != nil {
@@ -77,6 +89,7 @@ func Freeze(upper, out string) (*FreezeReport, error) {
 	opaqueDirs := make(map[string]struct{})
 	var copyTasks []copyTask
 	var hardlinkTasks [][2]string
+	var dirModes []dirModeTask
 	seenInodes := make(map[[2]uint64]string)
 	var symlinks uint64
 
@@ -95,10 +108,17 @@ func Freeze(upper, out string) (*FreezeReport, error) {
 			return nil, err
 		}
 		if di, err := os.Lstat(srcDir); err == nil {
-			_ = os.Chmod(dstDir, di.Mode().Perm())
+			dirModes = append(dirModes, dirModeTask{
+				rel:  filepath.ToSlash(relDir),
+				dst:  dstDir,
+				mode: di.Mode().Perm(),
+			})
 		}
-		if relDir != "" && isOpaqueDir(srcDir) {
-			opaqueDirs[filepath.ToSlash(relDir)] = struct{}{}
+		if relDir != "" {
+			relDirSlash := filepath.ToSlash(relDir)
+			if !isExcludedPath(relDirSlash, excludes) && isOpaqueDir(srcDir) {
+				opaqueDirs[relDirSlash] = struct{}{}
+			}
 		}
 
 		entries, err := os.ReadDir(srcDir)
@@ -107,9 +127,20 @@ func Freeze(upper, out string) (*FreezeReport, error) {
 		}
 		for _, de := range entries {
 			name := de.Name()
+			relPath := name
+			if relDir != "" {
+				relPath = filepath.Join(relDir, name)
+			}
+			relSlash := filepath.ToSlash(relPath)
+			if isExcludedPath(relSlash, excludes) {
+				continue
+			}
 			if name == ".wh..wh..opq" {
 				if relDir != "" {
-					opaqueDirs[filepath.ToSlash(relDir)] = struct{}{}
+					opqRel := filepath.ToSlash(relDir)
+					if !isExcludedPath(opqRel, excludes) {
+						opaqueDirs[opqRel] = struct{}{}
+					}
 				}
 				continue
 			}
@@ -119,15 +150,13 @@ func Freeze(upper, out string) (*FreezeReport, error) {
 				if relDir != "" {
 					whRel = filepath.ToSlash(filepath.Join(relDir, target))
 				}
-				whiteouts[whRel] = struct{}{}
+				if !isExcludedPath(whRel, excludes) {
+					whiteouts[whRel] = struct{}{}
+				}
 				continue
 			}
 
 			srcPath := filepath.Join(srcDir, name)
-			relPath := name
-			if relDir != "" {
-				relPath = filepath.Join(relDir, name)
-			}
 			dstPath := filepath.Join(out, relPath)
 
 			info, err := os.Lstat(srcPath)
@@ -135,7 +164,7 @@ func Freeze(upper, out string) (*FreezeReport, error) {
 				return nil, fmt.Errorf("lstat %s: %w", srcPath, err)
 			}
 			if st, ok := info.Sys().(*syscall.Stat_t); ok && isWhiteoutCharDev(st) {
-				whiteouts[filepath.ToSlash(relPath)] = struct{}{}
+				whiteouts[relSlash] = struct{}{}
 				continue
 			}
 
@@ -230,6 +259,25 @@ func Freeze(upper, out string) (*FreezeReport, error) {
 		if err := os.WriteFile(filepath.Join(out, OpaqueDirsFile), data, 0o644); err != nil {
 			return nil, err
 		}
+	}
+
+	// Apply final directory modes deepest-first (root last) so read-only (0555) dirs don't block writes.
+	sort.Slice(dirModes, func(i, j int) bool {
+		if dirModes[i].rel == "" {
+			return false
+		}
+		if dirModes[j].rel == "" {
+			return true
+		}
+		di := strings.Count(dirModes[i].rel, "/")
+		dj := strings.Count(dirModes[j].rel, "/")
+		if di != dj {
+			return di > dj
+		}
+		return dirModes[i].rel > dirModes[j].rel
+	})
+	for _, dm := range dirModes {
+		_ = os.Chmod(dm.dst, dm.mode)
 	}
 
 	return &FreezeReport{

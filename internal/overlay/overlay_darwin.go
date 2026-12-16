@@ -167,6 +167,227 @@ func writeDarwinUserXattrs(path string, xattrs map[string]string) error {
 	return nil
 }
 
+// resolveActualEntryName returns the exact on-disk directory entry spelling in
+// parentDir matching name (exact match first, then case-insensitive match for APFS).
+func resolveActualEntryName(parentDir, name string) (string, bool) {
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		return "", false
+	}
+	var foldMatch string
+	for _, de := range entries {
+		en := de.Name()
+		if en == name {
+			return en, true
+		}
+		if foldMatch == "" && strings.EqualFold(en, name) {
+			foldMatch = en
+		}
+	}
+	if foldMatch != "" {
+		return foldMatch, true
+	}
+	return "", false
+}
+
+// mergeOverlayInto applies an external read-only overlay into dstRoot (ws/merged)
+// using clonefile (0444 for regular files) and records every materialized entry's
+// actual on-disk POSIX relative path in ignoreSet (omitting directories that already
+// exist as real directories in baseRoot, preserving exact case on APFS).
+func mergeOverlayInto(srcRoot, dstRoot, baseRoot string, ignoreSet map[string]struct{}) error {
+	type restoreDirMode struct {
+		path string
+		mode os.FileMode
+	}
+	var tempWritable []restoreDirMode
+	writableSet := make(map[string]struct{})
+	ensureWritableDir := func(dir string) error {
+		if _, ok := writableSet[dir]; ok {
+			return nil
+		}
+		fi, err := os.Lstat(dir)
+		if err != nil {
+			return err
+		}
+		if fi.Mode().Perm()&0o200 == 0 {
+			if err := os.Chmod(dir, fi.Mode().Perm()|0o700); err != nil {
+				return err
+			}
+			tempWritable = append(tempWritable, restoreDirMode{path: dir, mode: fi.Mode().Perm()})
+			writableSet[dir] = struct{}{}
+		}
+		return nil
+	}
+	defer func() {
+		for i := len(tempWritable) - 1; i >= 0; i-- {
+			_ = os.Chmod(tempWritable[i].path, tempWritable[i].mode)
+		}
+	}()
+
+	type dirPair struct {
+		srcRel string
+		dstRel string
+	}
+
+	var newDirs []restoreDirMode
+	stack := []dirPair{{srcRel: "", dstRel: ""}}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+
+		srcDir := srcRoot
+		dstDir := dstRoot
+		if cur.srcRel != "" {
+			srcDir = filepath.Join(srcRoot, cur.srcRel)
+		}
+		if cur.dstRel != "" {
+			dstDir = filepath.Join(dstRoot, cur.dstRel)
+		}
+		entries, err := os.ReadDir(srcDir)
+		if err != nil {
+			return fmt.Errorf("readdir overlay %s: %w", srcDir, err)
+		}
+		for _, de := range entries {
+			name := de.Name()
+			if strings.ContainsAny(name, "\r\n") {
+				return fmt.Errorf("overlay entry name contains newline: %q", name)
+			}
+			childSrcRel := name
+			if cur.srcRel != "" {
+				childSrcRel = filepath.Join(cur.srcRel, name)
+			}
+			srcPath := filepath.Join(srcDir, name)
+			dstPath := filepath.Join(dstDir, name)
+
+			sinfo, err := os.Lstat(srcPath)
+			if err != nil {
+				return fmt.Errorf("lstat overlay %s: %w", srcPath, err)
+			}
+			dinfo, derr := os.Lstat(dstPath)
+			dstExists := derr == nil
+
+			actualName := name
+			if dstExists {
+				if onDisk, ok := resolveActualEntryName(dstDir, name); ok {
+					actualName = onDisk
+				}
+			}
+			childDstRel := actualName
+			if cur.dstRel != "" {
+				childDstRel = filepath.Join(cur.dstRel, actualName)
+			}
+
+			if sinfo.IsDir() {
+				baseIsDir := false
+				if baseRoot != "" {
+					baseParent := baseRoot
+					if cur.dstRel != "" {
+						baseParent = filepath.Join(baseRoot, cur.dstRel)
+					}
+					if bfi, berr := os.Lstat(filepath.Join(baseParent, actualName)); berr == nil && bfi.IsDir() {
+						baseIsDir = true
+					}
+				}
+				if dstExists {
+					if dinfo.IsDir() {
+						if !baseIsDir {
+							ignoreSet[filepath.ToSlash(childDstRel)] = struct{}{}
+						}
+						stack = append(stack, dirPair{srcRel: childSrcRel, dstRel: childDstRel})
+						continue
+					}
+					if err := ensureWritableDir(dstDir); err != nil {
+						return err
+					}
+					if err := os.Remove(filepath.Join(dstDir, actualName)); err != nil {
+						return err
+					}
+					actualName = name
+					childDstRel = name
+					if cur.dstRel != "" {
+						childDstRel = filepath.Join(cur.dstRel, name)
+					}
+				}
+				if err := ensureWritableDir(dstDir); err != nil {
+					return err
+				}
+				newDirPath := filepath.Join(dstDir, actualName)
+				if err := os.Mkdir(newDirPath, sinfo.Mode().Perm()|0o700); err != nil {
+					return err
+				}
+				newDirs = append(newDirs, restoreDirMode{path: newDirPath, mode: sinfo.Mode().Perm()})
+				if !baseIsDir {
+					ignoreSet[filepath.ToSlash(childDstRel)] = struct{}{}
+				}
+				stack = append(stack, dirPair{srcRel: childSrcRel, dstRel: childDstRel})
+				continue
+			}
+
+			if !(sinfo.Mode()&os.ModeSymlink != 0 || sinfo.Mode().IsRegular()) {
+				continue
+			}
+
+			if err := ensureWritableDir(dstDir); err != nil {
+				return err
+			}
+			if dstExists && dinfo.IsDir() {
+				ignoreSet[filepath.ToSlash(childDstRel)] = struct{}{}
+				if err := RemoveAllForce(filepath.Join(dstDir, actualName)); err != nil {
+					return err
+				}
+				actualName = name
+			} else if dstExists && actualName != name {
+				// Record the replaced case-variant base name too so Freeze does not emit a false whiteout.
+				ignoreSet[filepath.ToSlash(childDstRel)] = struct{}{}
+				if err := os.Remove(filepath.Join(dstDir, actualName)); err != nil {
+					return err
+				}
+				actualName = name
+			}
+
+			finalDst := filepath.Join(dstDir, actualName)
+			finalRel := actualName
+			if cur.dstRel != "" {
+				finalRel = filepath.Join(cur.dstRel, actualName)
+			}
+
+			if sinfo.Mode()&os.ModeSymlink != 0 {
+				target, err := os.Readlink(srcPath)
+				if err != nil {
+					return err
+				}
+				if _, lerr := os.Lstat(finalDst); lerr == nil {
+					if err := os.Remove(finalDst); err != nil {
+						return err
+					}
+				}
+				if err := os.Symlink(target, finalDst); err != nil {
+					return err
+				}
+				ignoreSet[filepath.ToSlash(finalRel)] = struct{}{}
+				continue
+			}
+			if sinfo.Mode().IsRegular() {
+				if _, _, err := tryReflinkOrCopy(srcPath, finalDst, 0o444); err != nil {
+					return err
+				}
+				if onDisk, ok := resolveActualEntryName(dstDir, actualName); ok {
+					if cur.dstRel != "" {
+						finalRel = filepath.Join(cur.dstRel, onDisk)
+					} else {
+						finalRel = onDisk
+					}
+				}
+				ignoreSet[filepath.ToSlash(finalRel)] = struct{}{}
+			}
+		}
+	}
+	for i := len(newDirs) - 1; i >= 0; i-- {
+		_ = os.Chmod(newDirs[i].path, newDirs[i].mode)
+	}
+	return nil
+}
+
 // mergeDepsInto merges shared deps into dstRoot without overwriting existing entries.
 func mergeDepsInto(depsRoot, dstRoot string) error {
 	type restoreDirMode struct {
@@ -317,13 +538,37 @@ func (a *APFSClone) Create(spec ForkSpec) (WorkspaceMeta, error) {
 
 	wsBase := filepath.Join(wsAbs, "base")
 	wsMerged := filepath.Join(wsAbs, "merged")
+	ignoreFilePath := filepath.Join(wsAbs, IgnoreFileName)
 	cleanupOnErr := func() {
 		if createdWsDir {
 			_ = RemoveAllForce(wsAbs)
 		} else {
 			_ = RemoveAllForce(wsBase)
 			_ = RemoveAllForce(wsMerged)
+			_ = os.Remove(ignoreFilePath)
 		}
+	}
+
+	overlayAbs := make([]string, 0, len(spec.Overlays))
+	for _, ov := range spec.Overlays {
+		if ov == "" {
+			continue
+		}
+		abs, err := filepath.Abs(ov)
+		if err != nil {
+			cleanupOnErr()
+			return WorkspaceMeta{}, err
+		}
+		fi, err := os.Stat(abs)
+		if err != nil {
+			cleanupOnErr()
+			return WorkspaceMeta{}, fmt.Errorf("stat overlay %s: %w", abs, err)
+		}
+		if !fi.IsDir() {
+			cleanupOnErr()
+			return WorkspaceMeta{}, fmt.Errorf("overlay %s is not a directory", abs)
+		}
+		overlayAbs = append(overlayAbs, abs)
 	}
 
 	if err := unix.Clonefile(baseAbs, wsBase, unix.CLONE_NOOWNERCOPY); err != nil {
@@ -353,20 +598,42 @@ func (a *APFSClone) Create(spec ForkSpec) (WorkspaceMeta, error) {
 		_ = os.Remove(probe)
 	}
 
+	var ignoreFile string
+	if len(overlayAbs) > 0 {
+		ignoreSet := make(map[string]struct{})
+		for _, ov := range overlayAbs {
+			if err := mergeOverlayInto(ov, wsMerged, wsBase, ignoreSet); err != nil {
+				cleanupOnErr()
+				return WorkspaceMeta{}, fmt.Errorf("apply overlay %s: %w", ov, err)
+			}
+		}
+		ignorePaths := make([]string, 0, len(ignoreSet))
+		for p := range ignoreSet {
+			ignorePaths = append(ignorePaths, p)
+		}
+		if err := WriteIgnoreFile(ignoreFilePath, ignorePaths); err != nil {
+			cleanupOnErr()
+			return WorkspaceMeta{}, err
+		}
+		ignoreFile = ignoreFilePath
+	}
+
 	return WorkspaceMeta{
 		Backend:     a.Name(),
 		WsDir:       wsAbs,
 		BaseDir:     wsBase,
 		MergedDir:   wsMerged,
+		IgnoreFile:  ignoreFile,
 		CloneTimeNS: cloneTimeNS,
 	}, nil
 }
 
-func (*APFSClone) Freeze(meta WorkspaceMeta, out string) (*FreezeReport, error) {
+func (*APFSClone) Freeze(meta WorkspaceMeta, out string, excludePaths map[string]struct{}) (*FreezeReport, error) {
 	t0 := time.Now()
 	if meta.BaseDir == "" || meta.MergedDir == "" {
 		return nil, fmt.Errorf("apfs-clone freeze requires base_dir and merged_dir in workspace metadata")
 	}
+	excludes := normalizeExcludePaths(excludePaths)
 	if err := RemoveAllForce(out); err != nil {
 		return nil, fmt.Errorf("remove existing out: %w", err)
 	}
@@ -530,7 +797,11 @@ func (*APFSClone) Freeze(meta WorkspaceMeta, out string) (*FreezeReport, error) 
 					if task.relDir != "" {
 						relOS = filepath.Join(task.relDir, name)
 					}
-					localWh = append(localWh, filepath.ToSlash(relOS))
+					relSlash := filepath.ToSlash(relOS)
+					if isExcludedPath(relSlash, excludes) {
+						continue
+					}
+					localWh = append(localWh, relSlash)
 				}
 
 				for name := range mergedMap {
@@ -539,6 +810,9 @@ func (*APFSClone) Freeze(meta WorkspaceMeta, out string) (*FreezeReport, error) 
 						relOS = filepath.Join(task.relDir, name)
 					}
 					relSlash := filepath.ToSlash(relOS)
+					if isExcludedPath(relSlash, excludes) {
+						continue
+					}
 					mPath := filepath.Join(mergedDirPath, name)
 					mInfo, err := os.Lstat(mPath)
 					if err != nil {

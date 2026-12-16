@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -108,7 +109,8 @@ type ExportOptions struct {
 	FileCache         string // optional local immutable file CAS cache
 	FileCacheKeepMode bool
 	NoXattrs          bool
-	EncryptKey        []byte // optional 32-byte AES-256-GCM key
+	EncryptKey        []byte              // optional 32-byte AES-256-GCM key
+	ExcludePaths      map[string]struct{} // optional POSIX relative paths to omit from export
 }
 
 type RestoreOptions struct {
@@ -529,7 +531,95 @@ type walkedItem struct {
 	info os.FileInfo
 }
 
-func walkTreeEntries(root string) ([]walkedItem, []string, []string, error) {
+func normalizeRelPath(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	p := filepath.ToSlash(raw)
+	p = strings.TrimLeft(p, "/")
+	if p == "" {
+		return ""
+	}
+	p = path.Clean(p)
+	if p == "." || p == ".." || strings.HasPrefix(p, "../") {
+		return ""
+	}
+	return p
+}
+
+func normalizeExcludePaths(in map[string]struct{}) map[string]struct{} {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(in))
+	for raw := range in {
+		if p := normalizeRelPath(raw); p != "" {
+			out[p] = struct{}{}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func isExcludedPath(rel string, excludes map[string]struct{}) bool {
+	if len(excludes) == 0 {
+		return false
+	}
+	if _, ok := excludes[rel]; ok {
+		return true
+	}
+	for cur := rel; ; {
+		idx := strings.LastIndexByte(cur, '/')
+		if idx < 0 {
+			return false
+		}
+		cur = cur[:idx]
+		if _, ok := excludes[cur]; ok {
+			return true
+		}
+	}
+}
+
+func inheritParentEntries(parentEntries map[string]ManifestEntry, excludes map[string]struct{}) map[string]ManifestEntry {
+	entries := make(map[string]ManifestEntry, len(parentEntries))
+	if len(excludes) == 0 {
+		for k, v := range parentEntries {
+			entries[k] = v
+		}
+		return entries
+	}
+	keys := make([]string, 0, len(parentEntries))
+	for k := range parentEntries {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	reassigned := make(map[string]string)
+	for _, k := range keys {
+		if isExcludedPath(k, excludes) {
+			continue
+		}
+		e := parentEntries[k]
+		if e.Type == "F" && e.HardlinkTo != "" && isExcludedPath(e.HardlinkTo, excludes) {
+			oldAnchor := e.HardlinkTo
+			if newAnchor, ok := reassigned[oldAnchor]; ok {
+				e.HardlinkTo = newAnchor
+			} else if orig, ok := parentEntries[oldAnchor]; ok {
+				e.FileHash = orig.FileHash
+				e.Chunks = orig.Chunks
+				e.Extents = orig.Extents
+				e.HardlinkTo = ""
+				reassigned[oldAnchor] = k
+			}
+		}
+		entries[k] = e
+	}
+	return entries
+}
+
+func walkTreeEntries(root string, excludePaths map[string]struct{}) ([]walkedItem, []string, []string, error) {
+	excludes := normalizeExcludePaths(excludePaths)
 	var items []walkedItem
 	whSet := make(map[string]struct{})
 	opqSet := make(map[string]struct{})
@@ -538,7 +628,11 @@ func walkTreeEntries(root string) ([]walkedItem, []string, []string, error) {
 		var loaded []string
 		if err := json.Unmarshal(data, &loaded); err == nil {
 			for _, w := range loaded {
-				whSet[w] = struct{}{}
+				ws := normalizeRelPath(w)
+				if ws == "" || isExcludedPath(ws, excludes) {
+					continue
+				}
+				whSet[ws] = struct{}{}
 			}
 		}
 	}
@@ -546,7 +640,11 @@ func walkTreeEntries(root string) ([]walkedItem, []string, []string, error) {
 		var loaded []string
 		if err := json.Unmarshal(data, &loaded); err == nil {
 			for _, o := range loaded {
-				opqSet[o] = struct{}{}
+				oslash := normalizeRelPath(o)
+				if oslash == "" || isExcludedPath(oslash, excludes) {
+					continue
+				}
+				opqSet[oslash] = struct{}{}
 			}
 		}
 	}
@@ -568,9 +666,20 @@ func walkTreeEntries(root string) ([]walkedItem, []string, []string, error) {
 			if relDir == "" && (name == overlay.WhiteoutsFile || name == overlay.OpaqueDirsFile) {
 				continue
 			}
+			relPath := name
+			if relDir != "" {
+				relPath = filepath.Join(relDir, name)
+			}
+			relSlash := filepath.ToSlash(relPath)
+			if isExcludedPath(relSlash, excludes) {
+				continue
+			}
 			if name == ".wh..wh..opq" {
 				if relDir != "" {
-					opqSet[filepath.ToSlash(relDir)] = struct{}{}
+					opqRel := filepath.ToSlash(relDir)
+					if !isExcludedPath(opqRel, excludes) {
+						opqSet[opqRel] = struct{}{}
+					}
 				}
 				continue
 			}
@@ -580,26 +689,24 @@ func walkTreeEntries(root string) ([]walkedItem, []string, []string, error) {
 				if relDir != "" {
 					whRel = filepath.ToSlash(filepath.Join(relDir, target))
 				}
-				whSet[whRel] = struct{}{}
+				if !isExcludedPath(whRel, excludes) {
+					whSet[whRel] = struct{}{}
+				}
 				continue
 			}
 			full := filepath.Join(dirPath, name)
-			relPath := name
-			if relDir != "" {
-				relPath = filepath.Join(relDir, name)
-			}
 			info, err := os.Lstat(full)
 			if err != nil {
 				return nil, nil, nil, err
 			}
 			if st, ok := info.Sys().(*syscall.Stat_t); ok && (st.Mode&syscall.S_IFMT) == syscall.S_IFCHR && unix.Major(uint64(st.Rdev)) == 0 && unix.Minor(uint64(st.Rdev)) == 0 {
-				whSet[filepath.ToSlash(relPath)] = struct{}{}
+				whSet[relSlash] = struct{}{}
 				continue
 			}
 			if info.IsDir() {
 				stack = append(stack, relPath)
 			}
-			items = append(items, walkedItem{rel: filepath.ToSlash(relPath), full: full, info: info})
+			items = append(items, walkedItem{rel: relSlash, full: full, info: info})
 		}
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].rel < items[j].rel })
@@ -733,11 +840,12 @@ func (s *LocalCAS) exportLocked(opts ExportOptions, writeRef bool) (*ExportRepor
 		}
 		parentEntries = pm.Entries
 	}
-	entries := make(map[string]ManifestEntry)
+	excludes := normalizeExcludePaths(opts.ExcludePaths)
+	var entries map[string]ManifestEntry
 	if opts.Upper != "" {
-		for k, v := range parentEntries {
-			entries[k] = v
-		}
+		entries = inheritParentEntries(parentEntries, excludes)
+	} else {
+		entries = make(map[string]ManifestEntry)
 	}
 
 	scanRoot := opts.Upper
@@ -748,7 +856,7 @@ func (s *LocalCAS) exportLocked(opts ExportOptions, writeRef bool) (*ExportRepor
 		return nil, fmt.Errorf("export requires --upper or --base")
 	}
 
-	items, whiteouts, opaqueDirs, err := walkTreeEntries(scanRoot)
+	items, whiteouts, opaqueDirs, err := walkTreeEntries(scanRoot, excludes)
 	if err != nil {
 		return nil, err
 	}
