@@ -128,11 +128,17 @@ When `OTEL_EXPORTER_OTLP_ENDPOINT` is unset, `mujo` uses the OpenTelemetry no-op
 
 ### Native macOS workspaces
 
-Use the same CLI commands on macOS. Keep the store, workspace and optional `--deps` on one APFS volume. No FUSE, VM or privileged mount is required. A fork clones each file using `clonefile(2)`. The base takes precedence over dependencies. Unchanged dependencies stay out of checkpoints. Changes to their private clones are included. Deleting a dependency does not remove it from the external dependency source.
+Use the same CLI commands on macOS. Keep the store, workspace and optional `--deps` on one APFS volume. No FUSE, VM or privileged mount is required. The first fork clones each file using `clonefile(2)`. The base takes precedence over dependencies. Unchanged dependencies stay out of checkpoints. Changes to their private clones are included. Deleting a dependency does not remove it from the external dependency source.
 
 Finish writes before committing. A commit scans the tree and compares inode, ctime, mtime, mode, size and link count with a local baseline. It clones changed files and records deletions for the existing CAS exporter. The scan is not an atomic volume snapshot. Transfer the store between hosts, keeping workspace metadata local. Only portable `user.*` extended attributes are checkpointed. Names reserved for overlay markers are unsupported. Use a case-sensitive volume for trees with case collisions.
 
-Fork, scan and discard costs grow with the number of paths. See [real repository measurements](docs/apfs-benchmarks.md) for cold and warm timings.
+After a fork, a detached worker prepares one unused clone per store. A subsequent fork of the same parent into a new directory claims it by atomic rename (`pool_hit: true`) and schedules a replacement. Concurrent misses, existing destination directories and forks with `--deps` use the ordinary clone path. This keeps external dependencies fresh. A used workspace never returns to the pool.
+
+On macOS, `discard` removes the workspace from its original path before returning. With `cleanup_pending: true`, physical deletion runs asynchronously. Finish writers first. A store accepts up to four queued trees, then falls back to synchronous deletion. Queued trees still occupy disk and are recoverable by the local account until deleted. If a worker stops, the next fork or discard can resume cleanup. Worker errors are recorded in `<store>/.apfs/last-error`.
+
+Keep `<store>/.apfs/` local and exclude it from backups and transfers. It contains disposable clones, metadata and possibly discarded workspace contents. Avoid placing active workspaces or source trees inside that private directory. The Linux CLI keeps its synchronous unmount and discard behavior.
+
+See [pool and discard measurements](docs/apfs-pool.md) and the [original APFS measurements](docs/apfs-benchmarks.md).
 
 ### Dependencies
 

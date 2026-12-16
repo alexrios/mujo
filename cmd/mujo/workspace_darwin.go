@@ -297,8 +297,6 @@ func (m wsMeta) freeze(out string) (*overlay.FreezeReport, error) {
 	return rep, nil
 }
 
-func (m wsMeta) unmount() error { return nil }
-
 // Concurrent forks must never see a partially restored tree.
 func restoreBase(st *cas.LocalCAS, commit, path string) error {
 	parent := filepath.Dir(path)

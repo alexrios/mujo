@@ -86,6 +86,10 @@ func main() {
 	if len(os.Args) < 2 || os.Args[1] == "-h" || os.Args[1] == "--help" {
 		usage()
 	}
+	if os.Args[1] == "_apfs-maintain" && len(os.Args) == 3 {
+		die(maintain(os.Args[2]))
+		return
+	}
 	rootCtx := context.Background()
 	shutdownMetrics, err := metrics.Init(rootCtx)
 	die(err)
@@ -423,10 +427,11 @@ func main() {
 			Store: *storeDir, Branch: *branch, Parent: commit,
 			LowerDirs: lowers, UpperDir: upper, WorkDir: work, MergedDir: merged,
 		}
-		die(meta.fork())
+		result := map[string]any{"workspace": *wsDir, "merged": merged, "branch": *branch, "parent": commit}
+		die(meta.acquire(result))
 		mb, _ := json.Marshal(meta)
 		die(os.WriteFile(filepath.Join(*wsDir, "ws.json"), mb, 0o644))
-		emitJSON(map[string]any{"workspace": *wsDir, "merged": merged, "branch": *branch, "parent": commit})
+		emitJSON(result)
 
 	case "exec":
 		fs := flag.NewFlagSet("exec", flag.ExitOnError)
@@ -504,15 +509,9 @@ func main() {
 		if *wsDir == "" {
 			usage()
 		}
-		mb, err := os.ReadFile(filepath.Join(*wsDir, "ws.json"))
-		if err == nil {
-			var meta wsMeta
-			if json.Unmarshal(mb, &meta) == nil && meta.MergedDir != "" {
-				die(meta.unmount())
-			}
-		}
-		die(os.RemoveAll(*wsDir))
-		emitJSON(map[string]any{"discarded": *wsDir})
+		result := map[string]any{"discarded": *wsDir}
+		die(discardWorkspace(*wsDir, result))
+		emitJSON(result)
 
 	case "branches":
 		fs := flag.NewFlagSet("branches", flag.ExitOnError)
