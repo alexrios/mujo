@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mujo/internal/cas"
+	"mujo/internal/overlay"
 )
 
 // Keep one clean, unpublished workspace per store. A claimed tree is never
@@ -95,7 +95,7 @@ func discardWorkspace(ws string, result map[string]any, wake wakeFunc) error {
 	}
 	root, err := runtimeDir(store)
 	if err != nil {
-		return removeTree(ws)
+		return overlay.RemoveAllForce(ws)
 	}
 	// Reserve one of four queue slots atomically. A sustained burst must
 	// eventually pay for deletion instead of consuming unbounded disk space.
@@ -112,13 +112,13 @@ func discardWorkspace(ws string, result map[string]any, wake wakeFunc) error {
 			return fmt.Errorf("retire workspace: %w", err)
 		}
 		if !wake.notify(store) {
-			return removeTree(trash)
+			return overlay.RemoveAllForce(trash)
 		}
 		result["cleanup_pending"] = true
 		return nil
 	}
 	wake.notify(store)
-	return removeTree(ws)
+	return overlay.RemoveAllForce(ws)
 }
 
 // No inherited pipes: callers waiting on CombinedOutput must not wait for
@@ -195,7 +195,7 @@ func drain(store, root string) error {
 	for _, e := range entries {
 		name := e.Name()
 		if strings.HasPrefix(name, "trash-") || name == "building" {
-			if err = removeTree(filepath.Join(root, name)); err != nil && first == nil {
+			if err = overlay.RemoveAllForce(filepath.Join(root, name)); err != nil && first == nil {
 				first = err
 			}
 		}
@@ -235,7 +235,7 @@ func refill(store, root, parent string) error {
 			if err = os.Rename(old, retired); err != nil && !os.IsNotExist(err) {
 				return err
 			}
-			if err = removeTree(retired); err != nil {
+			if err = overlay.RemoveAllForce(retired); err != nil {
 				return err
 			}
 		}
@@ -246,30 +246,4 @@ func refill(store, root, parent string) error {
 		return err
 	}
 	return os.Rename(tmp, ready)
-}
-
-// Ordinary deletion avoids a metadata walk. A read-only build directory
-// can block unlinking its children, so retry within the retired tree only.
-func removeTree(path string) error {
-	if err := os.RemoveAll(path); !errors.Is(err, os.ErrPermission) {
-		return err
-	}
-	root, err := os.OpenRoot(path)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	err = fs.WalkDir(root.FS(), ".", func(name string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return root.Chmod(name, 0700)
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	return os.RemoveAll(path)
 }

@@ -4,6 +4,7 @@
 `internal/overlay` manages local Linux copy-on-write workspaces (`fuse-overlayfs`, persistent `podman unshare` kernel `overlayfs`, and Btrfs subvolume snapshots) and creates immutable frozen snapshots of OverlayFS `upperdir` trees for safe checkpoint export.
 
 ## Interface
+- `CloneTree(src, dst)` requires a new destination outside the source tree. It uses APFS clonefile on macOS and FICLONE on Linux. Check `errors.Is(err, overlay.ErrCoWUnsupported)` for incompatible filesystems. Tree cloning never falls back to copying file data.
 - Constants: `[overlay.go:WhiteoutsFile]` (`.mujo_whiteouts.json`), `[overlay.go:OpaqueDirsFile]` (`.mujo_opaque.json`).
 - Frozen upperdir snapshots: `[overlay.go:Freeze]`, `[overlay.go:FreezeReport]`.
 - Unprivileged FUSE overlay: `[overlay.go:FuseOverlay]` (`Mount`, `Unmount`).
