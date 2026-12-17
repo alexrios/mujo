@@ -12,6 +12,43 @@ import (
 	"time"
 )
 
+func TestCLIHelpAndUsage(t *testing.T) {
+	bin := buildCLI(t, t.TempDir())
+	for _, tc := range []struct {
+		name string
+		args []string
+		code int
+	}{
+		{"help", []string{"--help"}, 0},
+		{"short help", []string{"-h"}, 0},
+		{"no arguments", nil, 2},
+		{"unknown command", []string{"unknown"}, 2},
+		{"missing workspace", []string{"commit"}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(bin, tc.args...)
+			var stdout, stderr strings.Builder
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Run(); cmd.ProcessState == nil {
+				t.Fatal(err)
+			}
+			if got := cmd.ProcessState.ExitCode(); got != tc.code {
+				t.Fatalf("exit code = %d, want %d", got, tc.code)
+			}
+			output := stderr.String()
+			if tc.code == 0 {
+				output = stdout.String()
+				if stderr.Len() != 0 {
+					t.Errorf("unexpected stderr: %s", stderr.String())
+				}
+			}
+			if !strings.Contains(output, "Core CAS subcommands:") {
+				t.Errorf("missing usage text in %q", output)
+			}
+		})
+	}
+}
+
 func TestCLILifecycle(t *testing.T) {
 	if _, err := exec.LookPath("fuse-overlayfs"); runtime.GOOS == "linux" && err != nil {
 		t.Skip("fuse-overlayfs not available")

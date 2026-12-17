@@ -23,8 +23,7 @@ import (
 	"mujo/internal/pgstore"
 )
 
-func usage() {
-	fmt.Fprintf(os.Stderr, `mujo (pure-Go, CGO_ENABLED=0): unified APFS/OverlayFS/Btrfs + packed CAS CLI
+const usageText = `mujo (pure-Go, CGO_ENABLED=0): unified APFS/OverlayFS/Btrfs + packed CAS CLI
 
 Core CAS subcommands:
   freeze    --upper <dir> --out <frozen_dir>
@@ -57,7 +56,10 @@ Workspace lifecycle subcommands:
   discard   --ws <dir>
   branches  --store <dir>
   verify    --a <dir> --b <dir>
-`)
+`
+
+func usage() {
+	fmt.Fprint(os.Stderr, usageText)
 	os.Exit(2)
 }
 
@@ -190,8 +192,12 @@ func loadCommitExcludes(ws string, meta wsMeta, excludeFile string) (explicit, a
 }
 
 func main() {
-	if len(os.Args) < 2 || os.Args[1] == "-h" || os.Args[1] == "--help" {
+	if len(os.Args) < 2 {
 		usage()
+	}
+	if os.Args[1] == "-h" || os.Args[1] == "--help" {
+		fmt.Print(usageText)
+		return
 	}
 	if os.Args[1] == "_apfs-maintain" && len(os.Args) == 3 {
 		die(maintain(os.Args[2]))
