@@ -2,33 +2,33 @@
 
 *無常 (impermanence): ephemeral workspaces, immutable checkpoints.*
 
-> Turn multi-second workspace setup into 21 ms throwaway forks and 5× faster agent loops, without paying database overhead on failed runs.
+> Decouple fast local copy-on-write agent workspaces from immutable packed checkpoints — zero Content-Addressed Store (CAS) I/O on discarded runs, `4.1 MiB` pure-Go static binary.
 
-### Overview
+## Overview
 
-`mujo` is a pure-Go (`CGO_ENABLED=0`) CLI and library that decouples **ephemeral workspace execution** from **immutable local checkpoints**. It runs parallel coding agents natively on macOS (APFS) and Linux (OverlayFS) and exports only retained generations into a content-addressed, packed, deduplicated CAS backed by local disk.
+`mujo` is a pure-Go (`CGO_ENABLED=0`) CLI and library that decouples **ephemeral workspace execution** from **immutable local checkpoints**. It runs parallel coding agents natively on macOS (APFS) and Linux (OverlayFS — `fuse-overlayfs` by default, or unprivileged in-process kernel `overlayfs` inside `mujo serve --stdio --backend kernel`) and exports only retained generations into a content-addressed, packed, deduplicated CAS backed by local disk.
 
-### Context
+## Context
 
-Parallel coding agents fork a prepared workspace, run compilers and test suites, discard ~90% of attempts, and publish ~10% as portable checkpoints for another worker or host.
+Parallel coding agents fork a prepared workspace, run compilers and test suites, discard ~90% of attempts, and retain ~10% as checkpoints.
 
 Coupling a FUSE filesystem and database into the execution hot path taxes every `stat`, `open`, and build step, including the ~90% of runs that are immediately discarded. `mujo` separates the two concerns:
 
-- **Execution**: the CLI mounts `fuse-overlayfs` on Linux or clones files on APFS, optionally adding a dependency tree (`--deps`). Discarding a failed attempt removes the workspace with zero CAS or database I/O.
-- **Persistence**: freezes the Linux `upperdir` or changed APFS paths into an immutable generation (using APFS clones on macOS or `FICLONE` with a parallel copy fallback on Linux), chunks changes with Gear-hash FastCDC + BLAKE3, applies bounded XOR deltas (max depth 4) + Zstd, and writes 4 MiB packfiles with atomic branch-head updates.
+- **Execution**: mounts `fuse-overlayfs` or unprivileged kernel `overlayfs` (`userxattr,volatile`) on Linux, or clones files on APFS on macOS, optionally stacking read-only dependency (`--deps`) and context (`--overlay`) layers. Discarding a failed attempt removes the workspace with zero CAS I/O.
+- **Persistence**: freezes the Linux `upperdir` or changed APFS paths into an immutable generation (using APFS `clonefile` on macOS or Linux `FICLONE` with a parallel copy fallback and `user.*` xattr preservation), chunks changes with Gear-hash FastCDC + BLAKE3, applies bounded XOR deltas (default depth 4, hard cap 16) + Zstd, and writes 4 MiB packfiles with atomic local branch-head updates.
 
 ![mujo Decoupled Architecture](docs/diagrams/mujo-architecture.png)
 
-### Usage
+## Usage
 
-#### Install & Agent Skill Setup
+### Install & Agent Skill Setup
 
 The installer detects your OS and CPU and downloads the latest release to `~/.local/bin/mujo`. Both platforms ship prebuilt binaries for `arm64` and `amd64`.
 
 | Platform | Release archives | Local workspace requirements |
 |---|---|---|
-| macOS (Apple silicon or Intel) | `darwin_arm64`, `darwin_amd64` | [Native APFS clones](#native-macos-workspaces). Keep the store and workspace on the same APFS volume. No FUSE, VM or privileged mount is required. |
-| Linux (ARM64 or x86-64) | `linux_arm64`, `linux_amd64` | The default CLI uses `fuse-overlayfs` and `fusermount3` with access to `/dev/fuse`. |
+| macOS (Apple silicon or Intel) | `darwin_arm64`, `darwin_amd64` | [Native APFS clones](#native-macos-workspaces). Keep the store and workspace on the same APFS volume. No FUSE, VM, or privileged mount is required. |
+| Linux (ARM64 or x86-64) | `linux_arm64`, `linux_amd64` | Default CLI uses `fuse-overlayfs` and `fusermount3` (`/dev/fuse`). For persistent sessions without FUSE daemons, use `mujo serve --stdio --backend kernel` (requires unprivileged user namespaces; no `sudo` or `podman`). |
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/alexrios/mujo/main/install.sh | sh
@@ -36,21 +36,16 @@ export PATH="$HOME/.local/bin:$PATH"
 command -v mujo
 ```
 
-To pin both the installer and the binary to [v0.2.5](https://github.com/alexrios/mujo/releases/tag/v0.2.5), use this command instead. The installer checks the archive against `checksums.txt` when `sha256sum` or `shasum` is available. The macOS binaries are ad hoc signed and have not been notarized.
+To pin both the installer and binary to [v0.2.5](https://github.com/alexrios/mujo/releases/tag/v0.2.5):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/alexrios/mujo/v0.2.5/install.sh | sh -s -- --version=v0.2.5
 ```
 
-To install the latest CLI with the portable agent skill for Codex, Claude Code, Antigravity and other `SKILL.md` harnesses, use `--with-skill`. The skill goes in `~/.agents/skills/mujo/SKILL.md`.
+Installer flags and overrides: `--with-skill` installs `~/.agents/skills/mujo/SKILL.md`; `--with-antigravity-plugin` installs the Antigravity plugin and lifecycle hooks; `--dir=<path>` (`MUJO_INSTALL_DIR`) overrides the binary directory. Env overrides: `MUJO_VERSION`, `MUJO_SKILL_DIR`, `MUJO_PLUGIN_DIR`, `GITHUB_TOKEN`. The macOS binaries are ad hoc signed and not notarized.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/alexrios/mujo/main/install.sh | sh -s -- --with-skill
-```
-
-For the full Antigravity plugin with the skill and automatic `SessionStart`, `PreToolUse` and `Stop` isolation hooks, use `--with-antigravity-plugin`.
-
-```bash
 curl -fsSL https://raw.githubusercontent.com/alexrios/mujo/main/install.sh | sh -s -- --with-antigravity-plugin
 ```
 
@@ -68,22 +63,19 @@ mkdir -p ~/.agents/skills
 ln -s "$(pwd)/skills/mujo" ~/.agents/skills/mujo
 ```
 
-Then just ask your agent what you want (the skill handles the `mujo` commands behind the scenes):
-
-Local parallel experiments:
+Then ask your agent what you want (the skill runs the `mujo` commands behind the scenes):
 
 > Test two or three competing ways to speed up our slowest endpoint in parallel and keep only the fastest one that passes all tests.
 
-#### Automatic Isolation Hooks
+### Automatic Isolation Hooks
 
 Use the bundled lifecycle hooks in [hooks/](hooks/README.md) when you want every session or subagent to get an isolated throwaway workspace automatically (zero tokens, zero prompt, guaranteed cleanup on exit):
 
 - `SessionStart` / `SubagentStart` runs `hooks/session_start.sh` to fork a throwaway `mujo` workspace.
+- `PreToolUse` runs `hooks/pre_tool_use_guard.sh` to guard against direct edits to the base repository while a workspace is active.
 - `Stop` / `SubagentStop` runs `hooks/session_stop.sh` to discard it cleanly (or commit first when `MUJO_AUTO_COMMIT=1`).
 
-Keep the skill enabled for deliberate branching, 3-way merges, and cross-host handoffs.
-
-#### Local Workspace Lifecycle
+### Local Workspace Lifecycle
 
 ```bash
 # Import a base tree and fork an isolated workspace (optional shared deps layer)
@@ -103,9 +95,11 @@ mujo verify  --a ./ws1/merged --b ./restored
 mujo discard --ws ./ws1
 ```
 
-#### External context layers
+For the full CLI flag reference and exit codes, see [cmd/mujo/README.md](cmd/mujo/README.md).
 
-Add instructions or reference material to a workspace without committing those paths. The last overlay wins. A layer can temporarily shadow a tracked file. Restoring the commit brings back the original file.
+### External Context Layers
+
+Add instructions or reference material to a workspace without committing those paths. The last `--overlay` wins and can temporarily shadow a tracked file; restoring the commit brings back the original file.
 
 ```bash
 mujo fork --store ./store --branch experiment --ws ./ws2 \
@@ -116,85 +110,79 @@ mujo commit --ws ./ws2 --exclude-file ./exclude.txt
 mujo discard --ws ./ws2
 ```
 
-Keep the layer directories stable while the workspace is active. Linux mounts them as lower directories. macOS clones regular files when possible and copies them when cloning is unavailable, including across volumes. Projected regular files have mode `0444`. Keep `<ws>/.mujo-ignore` intact. If this generated file is missing, commit fails. Shared directories allow changes to unrelated siblings.
+Keep overlay directories stable while the workspace is active and keep `<ws>/.mujo-ignore` intact (if missing, `commit` fails). `--exclude-file` takes one literal, case-sensitive, relative POSIX path per line; absolute paths (leading `/`) are rejected/ignored by `NormalizeRelPath`. Filtering is path-based, not a sandbox. See [internal/overlay/README.md](internal/overlay/README.md) and historical [docs/overlay-layers.md](docs/overlay-layers.md).
 
-Use `--exclude-file` on `commit` or `export` to omit paths even if they were in the parent. Supply one literal, case-sensitive, relative path per line. Directories include all descendants. Filtering is path-based. Copies made under other names can still be committed. See [examples, benchmarks and limits](docs/overlay-layers.md).
+### Deferred Initialization (`--lazy`)
 
-#### Deferred initialization
+For short-lived experiments on one APFS volume or a Linux filesystem with reflinks (Btrfs, XFS with `reflink=1`), use `mujo init --lazy --src ./repo --store ./store`. Keep the store outside the source and keep the source stable during initialization. It returns a `lazy:<id>` reference that CLI and stdio forks read directly; the first `commit`, `merge`, `restore`, or `pin` promotes it into packed `LocalCAS` storage (ordinary plaintext directories until promoted). Promoted IDs remain durable GC roots. See [internal/cas/README.md](internal/cas/README.md) and historical [docs/lazy-init.md](docs/lazy-init.md).
 
-For short-lived experiments on one APFS volume or a Linux filesystem with reflinks, use `mujo init --lazy --src ./repo --store ./store`. Keep the store outside the source and keep the source stable during initialization. If the filesystem cannot clone the tree, run the same command without `--lazy`.
-
-The command returns a `lazy:<id>` reference. CLI and stdio forks read the local snapshot directly. The first commit, merge, restore, pin or S3 push that needs the snapshot packs it into the CAS. The local snapshot contains ordinary files even if pack encryption is configured.
-
-`compact` can remove the snapshot directory after promotion once all workspaces using it are gone. The raw ID still resolves to the original packed data. This retains those chunks even after branches advance. See [lifecycle, measurements and limitations](docs/lazy-init.md).
-
-#### Operations: Pin Leases & Compaction
+### Pin Leases & Compaction
 
 ```bash
-# Lease-based reader pins (expired leases are auto-purged by compact)
+# Lease-based Time-to-Live (TTL) reader pins (expired leases are auto-purged by compact)
 mujo pin       --store ./store --ref main --id reader1 --ttl 10m
 mujo renew-pin --store ./store --id reader1 --ttl 10m
 mujo compact   --store ./store --dead-threshold 0.5
 mujo unpin     --store ./store --id reader1
 ```
 
-### Persistent sessions
+## Persistent Sessions (`serve --stdio`)
 
-Start `mujo serve --stdio` once from a trusted local client. Send a JSON object per line and read one response per line. Reuse the process across workspace operations. Starting a new client or shell for each request adds process startup time. The standalone CLI and shell hooks still work independently.
+Start `mujo serve --stdio [--backend fuse|kernel|auto]` once from a trusted local client. Send one UTF-8 JSON object per line on stdin and read one JSON object per line on stdout.
 
 ```json
 {"id":1,"op":"fork","store":"./store","branch":"agent1","ws":"./ws1","from":"main"}
-{"id":2,"op":"discard","ws":"./ws1"}
+{"id":2,"op":"exec","ws":"./ws1","cmd":["sh","-c","go test ./..."]}
+{"id":3,"op":"discard","ws":"./ws1"}
 ```
 
-After the fork response, use the returned `merged` path, finish writes and optionally commit with the regular CLI before sending discard. [Protocol and worker lifecycle](cmd/mujo/README.md#stdio-protocol) · [Benchmark results](docs/stdio-performance.md).
+- **`--backend fuse`** (default): mounts `fuse-overlayfs` so external host tools can browse `<ws>/merged`.
+- **`--backend kernel`** (Linux): re-execs once into an unprivileged user+mount namespace (`CLONE_NEWUSER | CLONE_NEWNS`) and mounts kernel `overlayfs` directly via `mount(2)` with `userxattr,volatile` (zero `sudo`, zero `podman`, zero FUSE daemons, automatic kernel teardown on exit). Run commands via `"op": "exec"` — standalone `mujo exec` explicitly fails on `kernel` workspaces because `<ws>/merged` is only mounted inside the session namespace.
+- **`--backend auto`**: probes userns kernel overlay via `_probe-userns` and falls back to `fuse` if unavailable.
 
-### Native macOS workspaces
+See [cmd/mujo/README.md](cmd/mujo/README.md#stdio-protocol) for the full contract and [docs/stdio-performance.md](docs/stdio-performance.md) for historical measurements.
 
-Use the same CLI commands on macOS. Keep the store and workspace on one APFS volume. External `--deps` and `--overlay` files can reside on another volume at the cost of copying their contents. The dependency root may be a symlink. On case-insensitive volumes shared directories use the base spelling. No FUSE, VM or privileged mount is required. The first fork clones each regular base file using `clonefile(2)`. The base takes precedence over dependencies. Unchanged dependencies stay out of checkpoints. Changes to their private workspace files are included. Deleting a dependency does not remove it from the external dependency source.
+## Native macOS Workspaces
 
-See the [integrity checks and cross-platform measurements](docs/integrity-apfs.md).
+### Requirements & Diff Semantics
 
-Finish writes before committing. A commit scans the tree and compares inode, ctime, mtime, mode, size and link count with a local baseline. It clones changed files and records deletions for the existing CAS exporter. The scan is not an atomic volume snapshot. Transfer the store between hosts, keeping workspace metadata local. Only portable `user.*` extended attributes are checkpointed. Names reserved for overlay markers are unsupported. Use a case-sensitive volume for trees with case collisions.
+Keep the store and workspace on one APFS volume. External `--deps` and `--overlay` files may reside on another volume at the cost of copying their contents. No FUSE, VM, or privileged mount is required. The first fork clones each regular base file with `clonefile(2)`. Stop writers before committing; `commit` scans the tree against a local baseline (not an atomic volume snapshot) and records changed files and deletions. Only portable `user.*` extended attributes are checkpointed.
 
-After a fork, a worker prepares one unused clone per store. A subsequent fork of the same parent into a new directory claims it by atomic rename (`pool_hit: true`) and schedules a replacement. Concurrent misses, existing destination directories and forks with `--deps` use the ordinary clone path. This keeps external dependencies fresh. A used workspace never returns to the pool.
+### Warm Pool
 
-On macOS, `discard` removes the workspace from its original path before returning. With `cleanup_pending: true`, physical deletion runs asynchronously. Finish writers first. A store accepts up to four queued trees, then falls back to synchronous deletion. Queued trees still occupy disk and are recoverable by the local account until deleted. If a worker stops, the next fork or discard can resume cleanup. Worker errors are recorded in `<store>/.apfs/last-error`.
+After a fork, a worker prepares one unused clone per store. A subsequent fork of the same parent into a new directory claims it by atomic rename (`pool_hit: true`) and schedules a replacement. Concurrent misses, existing destination directories, and forks with `--deps` use the ordinary clone path.
 
-Keep `<store>/.apfs/` local and exclude it from backups and transfers. It contains disposable clones, metadata and possibly discarded workspace contents. Avoid placing active workspaces or source trees inside that private directory. The Linux CLI keeps its synchronous unmount and discard behavior.
+### Deferred Discard & Privacy
 
-See [pool and discard measurements](docs/apfs-pool.md) and the [original APFS measurements](docs/apfs-benchmarks.md).
+`discard` removes the workspace from its original path before returning. With `cleanup_pending: true`, physical deletion runs asynchronously (up to 4 queued trees per store before falling back to synchronous deletion). Queued trees still occupy disk and remain recoverable by the local account until deleted. Keep `<store>/.apfs/` local and exclude it from backups and transfers. Worker errors are written to `<store>/.apfs/last-error`.
 
-### Dependencies
+## Dependencies
 
-- **Runtime**:
-  - macOS with APFS, or Linux with `fuse-overlayfs` + `fusermount3` (default CLI), or unprivileged kernel `overlayfs` inside `mujo serve --stdio --backend kernel` (pure Go `CLONE_NEWUSER | CLONE_NEWNS`, no `podman` or `sudo`).
-- **Build & Development**:
-  - Go 1.27+ and `mise`. Both `mise run build` and `mise run test` are 100% pure Go (`CGO_ENABLED=0`) and require no C compiler.
-  - Optional: `gcc` or `zig` is only needed if running `mise run test-race` (`go test -race`), because Go's race detector requires CGO.
+- **Runtime**: macOS with APFS, or Linux with `fuse-overlayfs` + `fusermount3` (default CLI) or unprivileged user namespaces for `mujo serve --stdio --backend kernel`.
+- **Build & Development**: Go 1.27+ and `mise`. Both `mise run build` and `mise run test` are 100% pure Go (`CGO_ENABLED=0`, 5 direct dependencies, 0 indirect). Optional: `gcc` or `zig` is only needed for `mise run test-race`.
 
-### Developers and Maintainers
+## Developers and Maintainers
 
-#### Package Layout
+### Package Layout
 
 ![mujo Package and Component Architecture](docs/diagrams/mujo-components.png)
 
 ```text
 mujo/
-├── cmd/mujo/            # CLI entrypoint & end-to-end lifecycle tests
+├── cmd/mujo/            # CLI (16 subcommands), serve --stdio, platform adapters & tests
 ├── internal/
-│   ├── cas/             # LocalCAS, FastCDC, MJCM/MJCI binary codecs, XOR deltas, AES-256-GCM, 3-way merge
-│   ├── overlay/         # APFS clones, Freeze, FuseOverlay, KernelOverlay
+│   ├── cas/             # LocalCAS, FastCDC, MJCM/MJCI codecs, XOR deltas, 3-way merge, lazy, pins, GC
+│   ├── overlay/         # FuseOverlay, KernelOverlay, Freeze, CloneTree, ignore/exclude rules
 │   ├── reflink/         # Cross-platform single-file CoW clone helpers (APFS / FICLONE)
 │   └── manifest/        # Deterministic SHA-256 tree manifest hashing & verification
-├── hooks/               # SessionStart/Stop & SubagentStart/Stop auto-isolation hooks
+├── hooks/               # SessionStart/Stop, SubagentStart/Stop & PreToolUse hooks
 ├── plugins/antigravity/ # Antigravity plugin manifest (plugin.json + hooks.json)
 ├── skills/mujo/         # Portable agent skill (SKILL.md)
 ├── install.sh           # Linux and macOS shell installer
 └── mise.toml            # Task runner
 ```
 
-#### Tasks (`mise`)
+### Tasks (`mise`)
 
 ```bash
 mise trust
@@ -202,29 +190,35 @@ mise run build      # CGO_ENABLED=0 static binary -> bin/mujo
 mise run vet        # go vet ./...
 mise run test       # CGO_ENABLED=0 go test -v -count=1 ./...
 mise run test-race  # go test -race -count=1 ./... (optional; requires gcc or zig cc)
-mise run bench      # CGO_ENABLED=0 go test -run=^$ -bench=. -benchmem ./internal/cas
+mise run bench      # CGO_ENABLED=0 go test -run=^$ -bench=. -benchmem -count=3 ./internal/cas
 mise run clean      # rm -rf bin/
 ```
 
-#### Core Invariants
+### Core Invariants
 
 1. **Pure Go static builds**: keep `CGO_ENABLED=0` for `mise run build` and `mise run test`.
-2. **Strict POSIX fidelity**: preserve bytes, modes, symlinks, hardlink groups, whiteouts, opaque dirs, sparse files (`SEEK_DATA`/`SEEK_HOLE`), and `user.*` xattrs by default (`--no-xattrs` is opt-in).
+2. **Strict POSIX fidelity**: preserve bytes, modes, symlinks, hardlink groups, whiteouts, opaque dirs, sparse files (including all-hole files), and `user.*` xattrs by default (`--no-xattrs` is opt-in).
 3. **Binary framing compatibility**: preserve `MJCM\x01` (manifests) and `MJCI\x01` (indexes).
 4. **Concurrency & crash safety**: keep `mise run test-race` at zero data races, all head/index writes atomic (`fsync` + `rename` under `flock`), and active TTL pins immune to compaction.
 
-#### Documentation Index
+### Documentation Index
 
 | Area | Document | Summary |
 |---|---|---|
-| CLI Entrypoints | [./cmd/README.md](./cmd/README.md) | Executable entrypoints (`cmd/mujo`) |
-| Core Packages | [./internal/README.md](./internal/README.md) | Package contracts for `cas`, `overlay`, `reflink`, `manifest` |
+| CLI & Stdio Contract | [./cmd/mujo/README.md](./cmd/mujo/README.md) | 16 subcommands, flags, exit codes, and `serve --stdio` protocol |
+| Core Packages | [./internal/README.md](./internal/README.md) | Package index for `cas`, `overlay`, `reflink`, `manifest` |
 | Design Index | [./docs/designs/SITEMAP.md](./docs/designs/SITEMAP.md) | Registry of architecture and design documents |
-| Architecture | [./docs/designs/mujo-architecture.md](./docs/designs/mujo-architecture.md) | System design, diagrams, alternatives considered, and invariants |
-| Agent Skill | [./skills/mujo/SKILL.md](./skills/mujo/SKILL.md) | Portable agent skill for parallel workspaces, 3-way merge, and checkpoints |
+| Architecture | [./docs/designs/mujo-architecture.md](./docs/designs/mujo-architecture.md) | System design, trust boundaries, diagrams, and alternatives |
+| Agent Skill | [./skills/mujo/SKILL.md](./skills/mujo/SKILL.md) | Portable agent skill for parallel workspaces and merges |
 | Lifecycle Hooks | [./hooks/README.md](./hooks/README.md) | Automatic throwaway workspace fork and cleanup hooks |
+| Historical: APFS CLI | [./docs/apfs-benchmarks.md](./docs/apfs-benchmarks.md) | 2026-12-16 macOS APFS vs Linux FUSE CLI measurements |
+| Historical: APFS Pool | [./docs/apfs-pool.md](./docs/apfs-pool.md) | 2026-12-16 warm clone pool & async retire measurements |
+| Historical: Integrity | [./docs/integrity-apfs.md](./docs/integrity-apfs.md) | 2026-12-16 v0.2.4→v0.2.5 integrity & regression checks |
+| Historical: Lazy Init | [./docs/lazy-init.md](./docs/lazy-init.md) | 2026-12-16 deferred CoW init measurements |
+| Historical: Overlays | [./docs/overlay-layers.md](./docs/overlay-layers.md) | 2026-12-16 `--overlay` & `--exclude-file` measurements |
+| Historical: Stdio | [./docs/stdio-performance.md](./docs/stdio-performance.md) | 2026-12-16 pre-`kernel` persistent stdio measurements |
 
-### License
+## License
 
 Copyright (c) 2026 Alex Rios.
 

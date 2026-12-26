@@ -1,5 +1,7 @@
 # Native workspace measurements
 
+> **Historical snapshot (2026-12-16):** Recorded against pre-refactor revisions (`541b46c` vs candidate). The reproduction command below mentions `--queued`, which was later removed (`QueuedExporter`); use `commit --ws "$ws" --deltas` on `HEAD`.
+
 Measured on 2026-12-16 with Go 1.27.5 and CGO disabled. macOS 27.3 ran on Apple M4 with APFS. The Linux x86-64 host ran kernel 7.0.0-30-generic on ext4 with fuse-overlayfs. Compare Linux revisions on the same machine. The hosts have different hardware and background loads.
 
 ## End-to-end CLI latency

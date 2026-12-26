@@ -1,5 +1,7 @@
 # Persistent stdio performance
 
+> **Historical snapshot (2026-12-16):** Recorded on `29ec98d` vs `1615050` before the Linux unprivileged `--backend kernel` backend was added and before `BtrfsSubvol` helpers were removed. Measured numbers remain intact.
+
 The comparison uses Go 1.27.5, CGO disabled, the merged pre-service baseline `29ec98d` and the service implementation `1615050`. The original pool and current main were merged before the comparison to keep CAS behavior constant. The three trees are the [Hugo, Go and TypeScript subsets](apfs-pool.md#source-trees). The two machines extracted the same tar archives.
 
 ## Apple M4, macOS 27.3, APFS

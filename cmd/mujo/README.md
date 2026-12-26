@@ -1,53 +1,71 @@
 # cmd/mujo
 
 ## Overview
-`cmd/mujo` is the CLI entrypoint for `mujo`. It parses subcommand flags, dispatches operations to `internal/cas`, `internal/overlay`, and `internal/manifest`, and writes single-line JSON responses to `stdout`.
+
+`cmd/mujo` is the canonical CLI and `serve --stdio` contract for `mujo`. It parses subcommand flags, dispatches operations to `internal/cas`, `internal/overlay`, and `internal/manifest`, and emits JSON responses to `stdout`.
 
 ## Stdio protocol
 
-`mujo serve --stdio [--backend fuse|kernel|auto]` reads UTF-8 JSON Lines from stdin. On Linux, `--backend fuse` (default) uses `fuse-overlayfs` so host tools can browse `merged`; `--backend kernel` re-execs once into an unprivileged user+mount namespace (`CLONE_NEWUSER | CLONE_NEWNS`) and mounts kernel `overlayfs` directly via `mount(2)` with `userxattr,volatile` (zero `sudo`, zero `podman`, zero FUSE daemons, automatic kernel teardown on exit); `--backend auto` probes userns kernel overlay and falls back to `fuse`. It handles requests in order and writes one JSON object to stdout per input line. Logs go to stderr. Keep requests below 64 KiB. The optional `id` is echoed when decoded. The client controls paths with the same filesystem privileges as the CLI. Connect only a trusted caller.
+`mujo serve --stdio [--backend fuse|kernel|auto]` reads UTF-8 JSON Lines from stdin, handles requests in order, and writes one JSON object to stdout per input line. Logs go to stderr. Keep requests below 64 KiB (overlong lines are drained cleanly and return an error). The optional `id` is echoed when decoded. The client controls paths with the same filesystem privileges as the CLI; connect only a trusted local caller.
+
+On Linux:
+
+- **`--backend fuse`** (default): mounts `fuse-overlayfs` so host tools can browse `<ws>/merged`.
+- **`--backend kernel`**: re-execs once into an unprivileged user+mount namespace (`CLONE_NEWUSER | CLONE_NEWNS`, mapping UID/GID `0` to the caller), sets `MS_REC|MS_PRIVATE`, clears `MUJO_IN_USERNS` so child commands never inherit it, pins the parent OS thread with `Pdeathsig: SIGKILL` (forwarding `SIGINT`/`SIGTERM`), and mounts kernel `overlayfs` directly via `mount(2)` with `userxattr,volatile`. No `sudo`, `podman`, or FUSE daemons are required; mounts tear down automatically when the session exits. `volatile` skips `sync`/`fsync` inside the ephemeral overlay (durable only once committed).
+- **`--backend auto`**: runs hidden `_probe-userns` and chooses `kernel` if unprivileged userns kernel overlay succeeds, otherwise falls back to `fuse` with a warning on stderr.
 
 | Operation | Required fields | Optional fields | Successful response |
 |---|---|---|---|
-| `fork` | `op`, `store`, `branch`, `ws` | `id`, `from` (default `main`), `deps`, `overlays` (array of directories, last wins) | `workspace`, `merged`, `branch`, `parent`, plus `backend: "kernel"` on Linux kernel backend or `pool_hit` on macOS |
-| `exec` | `op`, `ws`, `cmd` (array of argv strings) | `id` | `exit_code`, `stdout`, `stderr` (runs inside `merged`, so it works inside private `kernel` mount namespaces) |
-| `discard` | `op`, `ws` | `id` | `discarded`, plus `cleanup_pending` on macOS |
+| `fork` | `op`, `store`, `branch`, `ws` | `id`, `from` (default `main`), `deps`, `overlays` (array of directories, last wins) | `workspace`, `merged`, `branch`, `parent`, plus `backend: "kernel"` (Linux kernel backend) or `pool_hit` (macOS) |
+| `exec` | `op`, `ws`, `cmd` (non-empty argv array) | `id` | `exit_code` (`128 + signal` on signal termination), `stdout`, `stderr` (buffered in memory; rejects `store`/`branch`/`from`/`deps`/`overlays`) |
+| `discard` | `op`, `ws` | `id` | `discarded`, plus `cleanup_pending` (macOS) (rejects `store`/`branch`/`from`/`deps`/`overlays`/`cmd`) |
 
-The standalone CLI also accepts an empty directory for `fork --ws`. Use a dedicated directory. A successful `discard` removes the entire workspace. Keep `ws.json` and its workspace in place. New forks persist absolute paths, so subsequent commands can run from another working directory if `--ws` points to the original workspace. For older workspaces with relative metadata, finish from the original working directory.
+Notes:
 
-Use an initialized store, a new workspace directory and the same paths for subsequent operations. Relative paths resolve against the service's working directory. Treat a response with `error` as a failed request. Unknown fields, malformed JSON, unsupported operations and ordinary filesystem errors leave the session open. Before retrying a request whose response was lost, inspect the workspace. IDs correlate replies and do not deduplicate operations.
-
-Darwin starts two persistent goroutines per session. They consume a bounded channel of 16 notifications and drain the same disk-backed queue as standalone commands. The store lock serializes maintenance within a store, including across processes. Distinct stores can progress concurrently. Under pressure a full channel blocks the sender, a pool miss clones synchronously and a full four-tree retirement queue falls back to inline removal. A successful deferred discard releases the path immediately. Errors from later cleanup are reported on stderr and in the store's `.apfs/last-error`.
-
-Close stdin to finish the session. EOF drains local worker notifications and waits for these goroutines before exit. A different process may still own the store lock. Active workspaces remain usable. A later request can resume interrupted disk maintenance. Linux keeps the existing FUSE mount and synchronous unmount paths without APFS workers.
+- `fork` validates `cas.ValidateBranch(branch)`, rejects non-local refs/branches, and rejects recursive overlay projections via `overlay.CheckDestination`.
+- `MUJO_IN_USERNS=1` is trusted only when `os.Geteuid() == 0` inside the mapped userns, then immediately unset.
+- Standalone `mujo exec --ws <dir>` explicitly fails on `meta.Backend == "kernel"` (must run via `op: "exec"` inside the owning `serve --stdio` session).
+- Standalone `mujo discard --ws <dir>` unmounts in the caller's namespace, so `kernel` workspaces should be discarded inside their owning `serve --stdio` session.
+- `commit` reads `m.UpperDir` on the host filesystem; stop writers first.
+- Use an initialized store, a new workspace directory, and matching paths for subsequent operations. IDs correlate replies and do not deduplicate retries.
+- On macOS, `serve` starts two persistent goroutines consuming a bounded channel of 16 notifications drained against the disk-backed queue under the per-store lock (retirement queue capped at 4 trees before inline deletion). On Linux, `serve` keeps synchronous unmount/delete paths without APFS workers.
+- Close stdin to finish the session cleanly.
 
 ## Interface
-- Entrypoint `[main.go:main]` dispatches the following subcommands:
-  - `freeze` (`--upper`, `--out`) -> `[internal/overlay:Freeze]`
-  - `export` (`--store`, `--branch`, `--base`, `--upper`, `--parent`, `--chunk-kb`, `--chunker`, `--compress`, `--deltas`, `--max-delta-chain`, `--file-cache`, `--file-cache-keep-mode`, `--no-xattrs`, `--exclude-file`) -> `[internal/cas:LocalCAS.Export]`
-  - `restore` (`--store`, `--ref`, `--out`, `--file-cache`, `--file-cache-keep-mode`, `--readonly-base`, `--no-xattrs`) -> `[internal/cas:LocalCAS.RestoreWithOptions]`
-  - `merge` (`--store`, `--branch`, `--from`, `--policy`) -> `[internal/cas:LocalCAS.Merge]`
-  - `compact` (`--store`, `--dead-threshold`) -> `[internal/cas:LocalCAS.Compact]`
-  - `pin` (`--store`, `--ref`, `--id`, `--ttl`) -> `[internal/cas:LocalCAS.PinWithTTL]`
-  - `renew-pin` (`--store`, `--id`, `--ttl`) -> `[internal/cas:LocalCAS.RenewPin]`
-  - `unpin` (`--store`, `--id`) -> `[internal/cas:LocalCAS.Unpin]`
-  - `init` (`--store`, `--src`, `--branch`, `--lazy`) -> `LocalCAS.Export` by default or `LocalCAS.InitLazy` for a local CoW snapshot.
-  - `fork` (`--store`, `--branch`, `--ws`, `--from`, `--deps`, repeatable `--overlay`) -> uses a lazy snapshot directly or restores a packed base into `<store>/bases/<commit>`, mounts `[internal/overlay:FuseOverlay]` on Linux or claims a single-use prepared tree on APFS with a synchronous clone on miss, writes `<ws>/ws.json` (`[main.go:wsMeta]`)
-  - `exec` (`--ws`, `-- <cmd...>`) -> runs the command in `meta.MergedDir` with inherited stdin, stdout and stderr. Returns the child exit code or `128 + signal` for signal termination.
-  - `commit` (`--store`, `--branch`, `--ws`, `--deltas`, `--exclude-file`) -> freezes the Linux upper layer or changed macOS paths and exports via `LocalCAS.Export`
-  - `discard` (`--ws`) -> unmounts and removes the workspace on Linux. On Darwin, retires it by rename and queues deletion when capacity allows
-  - `branches` (`--store`) -> `[internal/cas:LocalCAS.Branches]`
-  - `verify` (`--a`, `--b`) -> `[internal/manifest:VerifyTrees]`
-- Helper functions: `[main.go:usage]`, `[main.go:emitJSON]`, `[main.go:die]`.
+
+Public subcommands (16):
+
+- `serve` (`--stdio`, `--backend fuse|kernel|auto`) -> `[serve.go:serveWithConfig]` via `[workspace_linux.go:runServe]` / `[workspace_darwin.go:runServe]`
+- `freeze` (`--upper`, `--out`) -> `[internal/overlay:Freeze]`
+- `export` (`--store`, `--branch`, `--base`, `--upper`, `--parent`, `--chunk-kb`, `--chunker`, `--compress`, `--deltas`, `--max-delta-chain` `0..16`, `--file-cache`, `--file-cache-keep-mode`, `--no-xattrs`, `--exclude-file`) -> `[internal/cas:LocalCAS.Export]`
+- `restore` (`--store`, `--ref`, `--out`, `--file-cache`, `--file-cache-keep-mode`, `--readonly-base`, `--no-xattrs`) -> `[internal/cas:LocalCAS.RestoreWithOptions]`
+- `merge` (`--store`, `--branch`, `--from`, `--policy fail|ours|theirs`) -> `[internal/cas:LocalCAS.Merge]`
+- `compact` (`--store`, `--dead-threshold`) -> `[internal/cas:LocalCAS.Compact]`
+- `pin` (`--store`, `--ref`, `--id`, `--ttl`) -> `[internal/cas:LocalCAS.PinWithTTL]`
+- `renew-pin` (`--store`, `--id`, `--ttl`) -> `[internal/cas:LocalCAS.RenewPin]`
+- `unpin` (`--store`, `--id`) -> `[internal/cas:LocalCAS.Unpin]`
+- `init` (`--store`, `--src`, `--branch`, `--lazy`) -> `LocalCAS.Export` by default or `LocalCAS.InitLazy` for a local copy-on-write (CoW) snapshot
+- `fork` (`--store`, `--branch`, `--ws`, `--from`, `--deps`, repeatable `--overlay`) -> uses a lazy snapshot directly or restores a packed base into `<store>/bases/<commit>`, mounts `FuseOverlay` on Linux or clones/claims a prepared tree on APFS, writes `<ws>/ws.json` (`[main.go:wsMeta]`)
+- `exec` (`--ws`, `-- <cmd...>`) -> runs the command in `meta.MergedDir` with inherited stdin, stdout, and stderr; returns child exit code or `128 + signal`. Rejects `meta.Backend == "kernel"`.
+- `commit` (`--store`, `--branch`, `--ws`, `--deltas`, `--exclude-file`) -> freezes Linux `upperdir` or changed macOS paths and exports via `LocalCAS.Export`
+- `discard` (`--ws`) -> unmounts and force-removes the workspace on Linux (`overlay.RemoveAllForce`), or retires by rename + bounded async deletion on macOS
+- `branches` (`--store`) -> `[internal/cas:LocalCAS.Branches]`
+- `verify` (`--a`, `--b`) -> `[internal/manifest:VerifyTrees]`
+
+Internal helper subcommands (not part of the public CLI): `_apfs-maintain <store>` (macOS background pool/retirement maintenance) and `_probe-userns` (Linux userns kernel overlay capability probe).
 
 ## Invariants
-- Exit codes are fixed: `0` on success, `1` on runtime error, unresolved merge conflict (`merge --policy fail`), or tree mismatch (`verify`), and `2` on invalid CLI arguments or `-h`/`--help` (`[main.go:usage]`).
-- Every subcommand except `exec` prints a single JSON object to `stdout` on success; errors are written to `stderr` prefixed with `error: `.
-- `fork` publishes successfully restored bases by rename under `<store>/bases/<commit>` and records workspace mount paths in `<ws>/ws.json` (`[main.go:wsMeta]`).
+
+- Exit codes are fixed: `0` on success (including `-h`/`--help`), `1` on runtime error, unresolved merge conflict (`merge --policy fail`), or tree mismatch (`verify`), and `2` on invalid CLI arguments (`[main.go:usage]`).
+- One-shot subcommands (except `exec`) print a single JSON object to `stdout` on success; `serve --stdio` emits JSON Lines (one JSON object per request). Errors go to `stderr` prefixed with `error: `.
+- `fork` publishes restored bases by rename under `<store>/bases/<commit>` and persists absolute paths in `<ws>/ws.json`.
 
 ## Side Effects
-- Spawns subprocesses (`fuse-overlayfs`, `fusermount3`, and user commands in `exec`).
+
+- Spawns subprocesses (`fuse-overlayfs`, `fusermount3`, user commands in `exec`, and self re-exec for Linux userns `_probe-userns` / `serve --backend kernel` or macOS `_apfs-maintain`).
+- Issues Linux `mount(2)`, `umount(2)`, and `CLONE_NEWUSER | CLONE_NEWNS` syscalls under `--backend kernel|auto`.
 - Reads and writes local CAS stores, workspace directories, and `<ws>/ws.json`.
 
 ## Verification
-- Run: `CGO_ENABLED=0 go test -v -count=1 ./cmd/mujo` (or `mise run test`)
+
+- Run: `CGO_ENABLED=0 go test -v -count=1 ./cmd/mujo` (includes `TestServeKernelLifecycle/{kernel,auto,colon-in-deps-path,standalone-commit-and-restore}` and `TestExecPropagatesStdinAndExitCode`).

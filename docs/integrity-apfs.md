@@ -1,5 +1,7 @@
 # Workspace integrity and regression checks
 
+> **Historical snapshot (2026-12-16):** Recorded against v0.2.4 (`e3c313a`) vs `988457a`. Mentions of "object-store promotion" and "queued commit" refer to removed `internal/objectcas` and `--queued` features. Measured numbers remain intact.
+
 Measured 2026-12-16 against v0.2.4 (`e3c313a`). Go 1.27.5, `CGO_ENABLED=0 go build -trimpath` for the CLI. Both hosts used the same [source subsets and selection procedure](apfs-pool.md#source-trees). The archive SHA-256 was `61d05c1c67766c656b344880df986cb4b5d7c6c31155a71d3bf0707670e7fa59`. Compare builds within each host. All timings are in milliseconds.
 
 ## Legacy refs

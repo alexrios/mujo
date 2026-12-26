@@ -1,58 +1,55 @@
 # mujo Architecture
 
-*   **Author:** Ephemeral-AI-Lab / mujo engineering team
-*   **Status:** Approved
-*   **Date:** 2026-12-26
+* **Author:** Ephemeral-AI-Lab / mujo engineering team
+* **Status:** Approved
+* **Date:** 2026-12-26
 
---------------------------------------------------------------------------------
+---
 
 ## Overview
 
-`mujo` is a pure-Go (`CGO_ENABLED=0`) static CLI and library for parallel coding-agent workspaces. It decouples ephemeral workspace execution (native copy-on-write filesystems: macOS APFS `clonefile(2)`, Linux `fuse-overlayfs`, unprivileged in-process kernel `overlayfs` with `userxattr` + `volatile`, or Btrfs subvolumes) from immutable portable checkpoint storage (content-addressed 4 MiB packfiles, compact binary manifests/indexes, optional AES-256-GCM encryption, and local or PostgreSQL + S3 metadata synchronization).
+`mujo` is a pure-Go (`CGO_ENABLED=0`) static CLI and library for parallel coding-agent workspaces. It decouples ephemeral workspace execution on native copy-on-write (CoW) filesystems (macOS APFS `clonefile(2)`, Linux `fuse-overlayfs`, or unprivileged in-process Linux kernel `overlayfs` with `userxattr,volatile`) from immutable local checkpoint storage (content-addressed 4 MiB packfiles, compact Zstd-compressed binary manifests and indexes, and atomic local branch-head updates).
 
 ## The Problem
 
-Parallel coding agents fork a prepared repository tree, run compilers and test suites, discard approximately 90% of attempts, and publish approximately 10% as portable checkpoints that another worker or host can restore.
+Parallel coding agents fork a prepared repository tree, run compilers and test suites, discard approximately 90% of attempts, and retain approximately 10% as checkpoints.
 
-Systems that place a FUSE daemon and database directly on the filesystem hot path (such as LayerFS 2.0.0) incur userspace syscall, single-threaded overlay-owner, and SQLite lookup overhead on every `stat`, `open`, `write`, and temporary build artifact—even for the ~90% of attempts that are immediately discarded. Furthermore, storing binary packs inside a monolithic SQLite file prevents incremental cross-host object sync.
+Systems that place a FUSE daemon and database directly on the filesystem hot path (such as LayerFS 2.0.0) incur userspace syscall, single-threaded overlay-owner, and SQLite lookup overhead on every `stat`, `open`, `write`, and temporary build artifact—even for the ~90% of attempts that are immediately discarded.
 
-`mujo` solves this by running execution directly on kernel-native copy-on-write filesystems (`fuse-overlayfs`, kernel `overlayfs`, or Btrfs snapshots) with zero CAS or database I/O during discarded runs, and invoking its content-addressed exporter only when an agent retains a generation.
+`mujo` separates execution from persistence: runs execute directly on native CoW workspaces with zero Content-Addressed Store (CAS) I/O during discarded attempts, and invoke the exporter only when an agent retains a generation.
 
 ## Goals
 
-*   Deliver a single static binary (`CGO_ENABLED=0`, zero shared-library dependencies) for Linux and macOS covering local and distributed workspace lifecycles, plus a persistent `mujo serve --stdio` session server.
-*   Bypass all CAS and database I/O for discarded attempts (`umount + rm -rf`).
-*   Preserve strict POSIX semantics on export and restore: file bytes, directories, permissions, symlinks, hardlink groups, OverlayFS whiteouts and opaque directories, sparse files (`SEEK_DATA`/`SEEK_HOLE`), and `user.*` extended attributes (`--no-xattrs` opt-in).
-*   Support crash-safe atomic branch-head updates (local `flock` + `fsync` + `rename`), bounded XOR delta chains (max depth 4), 3-way LCA branch merging, and TTL-based reader pins immune to online pack compaction.
-*   Maintain a clean, race-free Go codebase (`mise run test` and `mise run test-race` pass with zero data races).
+* Deliver a single static binary (`CGO_ENABLED=0`, zero shared-library dependencies, 5 direct Go dependencies) for Linux and macOS, plus a persistent `mujo serve --stdio` session server.
+* Bypass all CAS I/O for discarded attempts (`umount` + delete on Linux; rename + bounded async retirement on macOS APFS).
+* Preserve strict POSIX fidelity on export and restore: file bytes, directories, permissions, symlinks, hardlink groups, OverlayFS whiteouts and opaque directories, sparse files (including all-hole files via `SEEK_DATA`/`SEEK_HOLE` and `Ftruncate`), and `user.*` extended attributes (`--no-xattrs` opt-in).
+* Guarantee crash-safe atomic local branch-head updates (`flock` + `fsync` + `rename`), bounded XOR delta chains (default 4, hard cap `MaxAllowedDeltaChain = 16`), 3-way Lowest Common Ancestor (LCA) branch merging with `file/dir` conflict detection and hardlink re-anchoring, deferred initialization (`init --lazy`), non-committed context layers (`--overlay`), and Time-to-Live (TTL) reader pins immune to online pack compaction.
+* Maintain a clean, race-free Go codebase (`mise run test` and `mise run test-race` pass with zero data races).
 
 ## Non-Goals
 
-*   Replacing FUSE or Btrfs CoW for workloads dominated by frequent sparse 4 KiB in-place overwrites inside multi-100 MiB files on ext4 (where OverlayFS kernel copy-up copies the entire file).
-*   Providing a live POSIX network filesystem (NFS/SMB) or byte-range FUSE mount over remote S3 objects.
-*   Supporting native Windows execution (Linux and macOS only).
-
-## Open Questions
-
-*   **Live PostgreSQL + S3 multi-host WAN validation**: `internal/pgstore` unit tests validate schema/queries offline, and `internal/objectcas` validates against `LocalHTTPServer`. Automated CI against live PostgreSQL 16+ and MinIO/S3 over real WAN latency remains an operational follow-up.
+* Replacing FUSE or CoW filesystems for workloads dominated by frequent sparse 4 KiB in-place overwrites inside multi-100 MiB files on `ext4` (where kernel OverlayFS copy-up copies the entire file).
+* Providing a live POSIX network filesystem (NFS/SMB) or built-in remote object-store / database synchronization (S3 and PostgreSQL layers were intentionally removed to keep the default binary small and local-first).
+* Providing encryption at rest inside `mujo` packfiles (use filesystem/volume encryption such as FileVault or LUKS).
+* Supporting native Windows execution (Linux and macOS only).
 
 ## Critical User Journeys (CUJs)
 
 ### CUJ 1: Fork, Build, and Discard (~90% of Attempts)
 
-*   **Given**: A base repository imported into `<store>` (`mujo init`) and an optional shared read-only dependency directory (`--deps`).
-*   **When**: An agent runs `mujo fork --store <store> --branch agent1 --ws <ws> --from main --deps <deps>`, executes a failing build via `mujo exec`, and runs `mujo discard --ws <ws>`.
-*   **Then**: The build runs natively on OverlayFS/Btrfs with zero CAS or database writes, the shared dependency layer remains untouched, and `discard` unmounts and deletes the private `upperdir` without modifying `<store>`.
+* **Given**: A base repository imported into `<store>` (`mujo init`) and an optional shared read-only dependency directory (`--deps`).
+* **When**: An agent forks a workspace (`mujo fork` or `mujo serve --stdio --backend kernel`), executes a failing build (`mujo exec` or stdio `op: "exec"`), and runs `discard`.
+* **Then**: The build runs natively on APFS/OverlayFS with zero CAS writes, the shared dependency layer remains untouched, and `discard` removes the private workspace without modifying `<store>`.
 
-### CUJ 2: Commit, 3-Way Merge, and Cross-Host Restore (~10% Retained)
+### CUJ 2: Commit, 3-Way Merge, and Restore (~10% Retained)
 
-*   **Given**: Two sibling workspaces forked from `main` that modify disjoint paths.
-*   **When**: Both agents run `mujo commit --deltas`, `mujo merge --branch main --from <branch> --policy fail`, and another local worker restores via `mujo restore --ref main --file-cache <fcache> --readonly-base`.
-*   **Then**: `freeze` captures an immutable generation before background export, 3-way LCA merge produces a deterministic merged commit, `s3-push` uploads only new 4 MiB packs before advancing the remote ref, and `s3-pull` restores an identical tree verified by `mujo verify`.
+* **Given**: Two sibling workspaces forked from `main` that modify disjoint paths.
+* **When**: Both agents run `mujo commit --deltas`, `mujo merge --branch main --from <branch> --policy fail`, and another worker restores via `mujo restore --ref main --out ./restored --file-cache ./fcache --readonly-base`.
+* **Then**: `Freeze` captures an immutable generation before export, 3-way LCA merge produces a deterministic merged commit (rejecting `file/dir` collisions and re-anchoring surviving hardlinks), and `restore` materializes an identical tree verified by `mujo verify`.
 
-## Technical Plan (Architecture)
+## Technical Architecture
 
-![mujo Decoupled Execution and Persistence Architecture](../diagrams/mujo-architecture.png)
+![mujo Decoupled Architecture](../diagrams/mujo-architecture.png)
 
 *Editable source: [mujo-architecture.excalidraw](../diagrams/mujo-architecture.excalidraw) ([SVG](../diagrams/mujo-architecture.svg)).*
 
@@ -60,98 +57,90 @@ Systems that place a FUSE daemon and database directly on the filesystem hot pat
 
 ```mermaid
 flowchart TD
-    CLI["cmd/mujo (CLI, serve --stdio, Lifecycle)"]
-    OV["internal/overlay (Freeze, FuseOverlay, KernelOverlay, APFS)"]
+    CLI["cmd/mujo (16 CLI Subcommands, serve --stdio)"]
+    OV["internal/overlay (FuseOverlay, KernelOverlay, Freeze, CloneTree, Ignore)"]
     REF["internal/reflink (APFS clonefile / Linux FICLONE)"]
-    CAS["internal/cas (LocalCAS, FastCDC, MJCM/MJCI, XOR Deltas, Merge, Compact, Lazy)"]
+    CAS["internal/cas (LocalCAS, FastCDC, MJCM/MJCI, XOR Deltas, Merge, Lazy, Compact)"]
     MAN["internal/manifest (Deterministic SHA-256 Tree Verification)"]
 
     CLI --> OV
     CLI --> CAS
     CLI --> MAN
     OV --> REF
+    CAS --> REF
     CAS --> OV
 ```
 
 ### Data Flow & Storage Formats
+
 1. **Execution (`internal/overlay`, `internal/reflink`)**:
-   - **Linux**: mounts an immutable lower tree (optionally stacked with `--deps` and non-committed `--overlay` context layers) under a private `upperdir` via `fuse-overlayfs` (default CLI) or unprivileged in-process `KernelOverlay` (`CLONE_NEWUSER | CLONE_NEWNS` + `mount(2)` with `userxattr,volatile` inside `mujo serve --stdio --backend kernel|auto`).
-   - **macOS**: clones base files with APFS `clonefile(2)` backed by a 1-clone warm pool per store and an async 4-tree retirement queue (no FUSE or VM required).
-   - **Deferred init (`--lazy`)**: keeps a local CoW snapshot until the first commit, merge, restore, pin, or S3 push packs it into `LocalCAS`.
-   - `Freeze` snapshots Linux `upperdir` via `ioctl(FICLONE)` reflink (with parallel copy fallback) or diffs macOS workspace metadata against the local baseline, recording whiteouts (`0/0` char devs, `.wh.*`) and opaque directory xattrs.
+   * **Linux**: mounts an immutable lower tree (optionally stacked with `--deps` and non-committed `--overlay` context layers) under a private `upperdir` via `fuse-overlayfs` (default CLI) or unprivileged in-process `KernelOverlay` (`CLONE_NEWUSER | CLONE_NEWNS` + `mount(2)` with `userxattr,volatile` inside `mujo serve --stdio --backend kernel|auto`).
+   * **macOS**: clones base files with APFS `clonefile(2)` backed by a 1-clone warm pool per store and an async 4-tree retirement queue (no FUSE or VM required).
+   * **Deferred init (`--lazy`)**: keeps a local CoW snapshot until the first commit, merge, restore, or pin promotes it into `LocalCAS`.
+   * **`Freeze`**: snapshots Linux `upperdir` via `ioctl(FICLONE)` reflink (with parallel copy fallback and `user.*` xattr preservation) or diffs macOS workspace metadata against the local baseline, recording whiteouts (`0/0` char devs, `.wh.*`) and opaque directory xattrs.
 2. **Local CAS (`internal/cas`)**:
-   - Files `< 128 KiB` are chunked directly; files `>= 128 KiB` use Gear-hash FastCDC (`16 KiB` min / `64 KiB` target / `256 KiB` max) with 32-byte BLAKE3 digests (`[digest.go:Digest]`).
-   - Optional XOR deltas (`[delta.go:EncodeXORDelta]`) are bounded to `MaxDeltaChain = 4` and accepted only when the encoded delta is `< 85%` of the standalone encoded chunk.
-   - Chunks are packed into `4 MiB` packfiles (`packs/<id>.pack`).
-   - Manifests (`MJCM\x01` + Zstd) and chunk indexes (`MJCI\x01` + Zstd) use compact binary framing.
-   - Restore shards regular files by parent directory across `GOMAXPROCS` workers using `unix.Openat`, skipping `fchmod` when `umask` matches, and linking immutable files from `--file-cache` when `--readonly-base` is set.
-3. **Distributed Sync (`internal/objectcas`, `internal/pgstore`)**:
-   - `ObjectCASStore.Push` checks `knownPacks` and `S3.Head` across concurrent workers, uploads only missing packs, then writes manifest, index, and branch ref.
-   - `PGMetaStore` persists `branches` (with single-statement CAS `UpdateBranchHeadCAS`), `commits`, `packs`, and TTL-bounded `reader_pins` (`expires_at > NOW()`).
+   * Files `< 128 KiB` are chunked directly; files `>= 128 KiB` use Gear-hash FastCDC (`16 KiB` min / `64 KiB` target / `256 KiB` max) with 32-byte BLAKE3 digests.
+   * Optional XOR deltas (`EncodeXORDelta`) are bounded to default depth `4` (hard cap `MaxAllowedDeltaChain = 16`) and accepted only when the encoded delta is `< 85%` of the standalone encoded chunk.
+   * Chunks are packed into `4 MiB` packfiles (`packs/<id>.pack`).
+   * Manifests (`manifests/<commit>.json`) and chunk indexes (`index.json`) store **binary Zstd-compressed** `MJCM\x01` and `MJCI\x01` payloads despite their `.json` filenames.
+   * Restore validates every entry/hardlink path and rejects non-directory ancestors before touching disk, shards regular files by parent directory across `GOMAXPROCS` workers using `unix.Openat`, writes `user.*` xattrs before applying final read-only modes, and hardlinks immutable files from `--file-cache` when `--readonly-base` is set.
+   * See canonical package details in [internal/cas/README.md](../../internal/cas/README.md) and [internal/overlay/README.md](../../internal/overlay/README.md).
+
+## Trust Boundaries & Honest Limitations
+
+* **Private mount namespace (`--backend kernel`)**: `mujo serve --stdio --backend kernel` (and `auto` when `_probe-userns` succeeds) re-execs once into `CLONE_NEWUSER | CLONE_NEWNS` mapping container UID/GID `0` to the host caller, sets `MS_REC|MS_PRIVATE`, unsets `MUJO_IN_USERNS` so `exec` children never inherit it, and pins the parent OS thread with `Pdeathsig: SIGKILL` so the namespace child dies with the wrapper. Because mounts are private to that session, host tools cannot browse `<ws>/merged` and standalone `mujo exec` explicitly fails on `kernel` workspaces (use `op: "exec"` over stdio).
+* **`volatile` durability trade-off**: Linux `KernelOverlay` mounts with `userxattr,volatile`, skipping `sync`/`fsync` on the ephemeral overlay. An unclean host crash can leave an uncommitted `upperdir`/`workdir` inconsistent; durability begins only after `mujo commit` exports into `LocalCAS`.
+* **Mount-option size limit**: Linux `mount(2)` truncates option strings at `PAGE_SIZE - 1`; `KernelOverlay.Mount` rejects option strings `>= unix.Getpagesize()`.
+* **`serve --stdio` trust model**: designed for a trusted local caller with the same filesystem privileges; requests are capped at `64 KiB`, and `id` correlates replies without deduplicating retries.
+* **macOS `.apfs/` privacy**: `<store>/.apfs/` stores disposable clones, metadata, and possibly discarded workspace contents until async deletion completes. Keep it local and exclude it from backups and transfers.
+* **Path-based overlay exclusions**: `--overlay` and `--exclude-file` are not a security sandbox. Copying excluded content under another filename still commits it.
+* **Local-only / unencrypted stores**: `--lazy` snapshots, packs, manifests, and indexes are stored unencrypted on local disk.
 
 ## Alternatives Considered
 
 ### Alternative A: Stock LayerFS 2.0.0 (FUSE + Embedded SQLite Packs)
 
-*   **Pros**: Sub-millisecond sparse 4 KiB in-place overwrites inside 100 MiB files (no copy-up); single-file local store; built-in history and branch model.
-*   **Cons**: Every cold `stat`, `open`, `write`, and temporary build artifact crosses FUSE and serializes through the workspace's single-threaded overlay owner and SQLite DB; rename-based editor saves bypass write recognition and pay double SQLite I/O + full rechunking; SQLite backups upload the entire store file rather than incremental packs; `project export` breaks hardlinks and densifies sparse files.
-*   **Reason for Rejection**: Rejected by author for general coding-agent fleets because empirical 30-pair benchmarks showed native OverlayFS + decoupled CAS cuts 10k-file metadata discard time by 49.7% (`230.4 ms` vs `457.9 ms`), fork-and-discard time by 80.3%, and rename-based 100 MiB saves by 72.3%, with break-even retention `S/E = 2.21` (winning at 0%, 10%, and 100% retention).
+* **Pros**: Sub-millisecond sparse 4 KiB in-place overwrites inside 100 MiB files (no copy-up); single-file local store; built-in history and branch model.
+* **Cons**: Every cold `stat`, `open`, `write`, and temporary build artifact crosses FUSE and serializes through the workspace's single-threaded overlay owner and SQLite DB; rename-based editor saves pay double SQLite I/O + full rechunking; `project export` breaks hardlinks and densifies sparse files.
+* **Reason for Rejection**: Rejected for general coding-agent fleets because empirical 30-pair benchmarks showed native OverlayFS + decoupled CAS cut 10k-file metadata discard time by 49.7% (`230.4 ms` vs `457.9 ms`), fork-and-discard time by 80.3%, and rename-based 100 MiB saves by 72.3% (break-even retention ratio `S/E = 2.21` — store-overhead `S` divided by execution-overhead savings `E`).
 
 ### Alternative B: Python Prototype (`overlaycas-py`)
 
-*   **Pros**: Fast to iterate during Round 1–3 exploration; zero third-party dependencies.
-*   **Cons**: Single-threaded GIL bottleneck on hashing, chunking, and Zstd compression; high per-file syscall overhead during 10k-file restore and 100 MiB export (~900 ms).
-*   **Reason for Rejection**: Rejected by author for production because compiled parallel workers with native BLAKE3, directory-sharded `openat` restores, and static deployment are required for low-latency local and shared checkpoints.
+* **Pros**: Fast iteration during early exploration; zero third-party dependencies.
+* **Cons**: Single-threaded GIL bottleneck on hashing, chunking, and Zstd compression; high per-file syscall overhead (~900 ms on 100 MiB export).
+* **Reason for Rejection**: Rejected for production in favor of compiled parallel workers with native BLAKE3, directory-sharded `openat` restores, and static deployment.
 
 ### Alternative C: Rust Core (`overlaycas-rs`)
 
-*   **Pros**: Native speed with Rayon + BLAKE3 + Zstd; strong memory safety.
-*   **Cons**: Requires C toolchain/sysroot workarounds (`zig cc`) on minimal hosts without `gcc`, longer incremental compile times, and heavier dependency management for S3 SigV4 + PostgreSQL client integration.
-*   **Reason for Rejection**: Rejected by author in favor of pure Go (`CGO_ENABLED=0`), which achieves comparable throughput via `GOMAXPROCS` workers, directory-sharded `unix.Openat`, pooled Zstd encoders/decoders, and zero-CGO static builds while integrating `pgx/v5` + `sqlc` and pure-Go S3 SigV4 in one binary.
+* **Pros**: Native speed with Rayon + BLAKE3 + Zstd; strong memory safety.
+* **Cons**: Requires C toolchain/sysroot workarounds (`zig cc`) on minimal hosts without `gcc` and longer incremental compile times.
+* **Reason for Rejection**: Rejected in favor of pure Go (`CGO_ENABLED=0`), achieving low latency via `GOMAXPROCS` workers, directory-sharded `unix.Openat`, and pooled Zstd encoders/decoders in one static binary.
 
-### Alternative D: Chunk-Granular WAN `Range GET` over Object Storage
+### Alternative D: Distributed S3 + PostgreSQL + OpenTelemetry + Pack Encryption
 
-*   **Pros**: Avoids downloading unused chunks from a 4 MiB packfile when only one small file is needed.
-*   **Cons**: Amplifies HTTP request count and WAN RTT when restoring multi-file working sets, and interacts poorly with depth-4 delta chains whose base chunks reside in older packs (up to 5 dependent `Range GET`s per chunk).
-*   **Reason for Rejection**: Rejected by author in favor of pack-granular `GET` backed by a local NVMe `PackCacheDir` (`0444` read-only cache) and `--file-cache` hardlinking, which amortizes WAN RTT across 4 MiB packs and eliminates repeat downloads across workers on the same host.
+* **Pros**: Built-in multi-host checkpoint sync, fleet branch-head compare-and-swap, OTLP metrics, and AES-256-GCM pack encryption.
+* **Cons**: Added ~2,500 lines of code, 19 Go dependencies (`pgx/v5`, 5 OTel packages, protobuf), and bloated the CLI binary from `4.1 MiB` to `15 MiB` while most agent workloads ran on a single workstation or server.
+* **Reason for Rejection**: Removed from `main` (recoverable from git history before commit `546de38`) so the default build stays lean, fast to compile, and local-first.
 
---------------------------------------------------------------------------------
+## Verification & Benchmarks
 
-## Non-Functional Requirements
+* **Build**: `mise run build` (`CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/mujo ./cmd/mujo`)
+* **Static analysis**: `mise run vet` (`go vet ./...`)
+* **Unit & integration tests**: `mise run test` (`CGO_ENABLED=0 go test -v -count=1 ./...`)
+* **Race detection**: `mise run test-race` (`go test -race -count=1 ./...`)
+* **Microbenchmarks**: `mise run bench` (`CGO_ENABLED=0 go test -run=^$ -bench=. -benchmem -count=3 ./internal/cas`). Note: `internal/cas/cas_bench_test.go` currently benchmarks synthetic 100-file (~4.8 KiB compressible Go source) `Export` and `Restore` below the 128 KiB FastCDC threshold — it is a `LocalCAS` regression baseline, not an end-to-end overlay, FastCDC, or delta benchmark.
+* **Historical E2E benchmark snapshots**: see the `docs/` index in [README.md](../../README.md#documentation-index).
 
-### Key Invariants & Empirical Summary
-- **Crash & concurrency safety**: All local metadata updates use `flock` + `fsync` + `rename` (`[cas.go:atomicWrite]`); PostgreSQL branch heads use conditional SQL CAS (`[store.go:PGMetaStore.UpdateBranchHeadCAS]`). Active TTL pins (`PinRecord.ExpiresAt` / `reader_pins.expires_at`) prevent `CompactWithOptions` from deleting live packs; expired pins are automatically purged during compaction.
-- **Security**: Optional pack encryption uses AES-256-GCM (`MJCE\x01`) with a 12-byte random nonce per pack and `MJCE\x01` as AAD; key material is supplied via `--encrypt-key-hex` or `MUJO_ENCRYPT_KEY` (64 hex chars).
-- **Performance (v1/v2 empirical baseline)**:
-  - Native OverlayFS + tracked CAS beat stock LayerFS 2.0.0 SQLite by 49.7% on 30-pair 10k-file metadata discard (`S/E = 2.21`), 80.3% on 256 MiB fork-and-discard, and 72.3% on 100 MiB atomic-rename saves.
-  - Binary `MJCM`/`MJCI` framing, directory-sharded `unix.Openat` restores, `--file-cache --readonly-base` hardlinking, and in-process unprivileged `KernelOverlay` (`userxattr,volatile`) eliminate both Python export overhead and per-workspace `fuse-overlayfs` / `podman unshare` daemon overhead.
-  - Known boundary: sparse 4 KiB in-place overwrites on 100 MiB files on ext4 OverlayFS incur full-file copy-up (~117 ms vs `0.7 ms` in stock LayerFS); use Btrfs snapshots or LayerFS for that workload class.
+## Additional Resources
 
-### Additional Resources
-*   [Repository README](../../README.md)
-*   [internal/cas Contract](../../internal/cas/README.md)
-*   [internal/objectcas Contract](../../internal/objectcas/README.md)
-*   [internal/pgstore Contract](../../internal/pgstore/README.md)
+* [Repository README](../../README.md)
+* [CLI & Stdio Protocol Contract](../../cmd/mujo/README.md)
+* [internal/cas Contract](../../internal/cas/README.md)
+* [internal/overlay Contract](../../internal/overlay/README.md)
+* [internal/manifest Contract](../../internal/manifest/README.md)
+* [Lifecycle Hooks](../../hooks/README.md)
+* [Agent Skill](../../skills/mujo/SKILL.md)
 
---------------------------------------------------------------------------------
+---
 
-## Detailed Implementation Plan
-
-All active local packages are implemented and verified in the `mujo` repository:
-
-1. `internal/cas/` — `LocalCAS`, FastCDC, `MJCM`/`MJCI`/`MJCE` codecs, XOR deltas, 3-way merge, TTL pins, compaction, lazy snapshots, queued exporter.
-2. `internal/overlay/`, `internal/reflink/`, `internal/manifest/`, `cmd/mujo/` — CoW workspace backends, single-file reflink helpers, deterministic SHA-256 tree verification, CLI, and `serve --stdio`.
-
-*Historical note:* `internal/objectcas`, `internal/pgstore`, `internal/metrics`, AES-256-GCM pack encryption (`MJCE\x01`), legacy JSON manifest/index fallbacks, `QueuedExporter`, `PrefetchList`, and unused `BtrfsSubvol` helpers were removed to keep the local build lean (recoverable from git history if needed later).
-
-### Verification Plan
-
-*   **Compilation/Build**: `mise run build` (`CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/mujo ./cmd/mujo`)
-*   **Static Analysis**: `mise run vet` (`go vet ./...`)
-*   **Unit & Integration Tests**: `mise run test` (`CGO_ENABLED=0 go test -v -count=1 ./...`)
-*   **Race Detection**: `mise run test-race` (`go test -race -count=1 ./...`)
-*   **Microbenchmarks**: `mise run bench` (`CGO_ENABLED=0 go test -run=^$ -bench=. -benchmem -count=3 ./internal/cas`)
-
---------------------------------------------------------------------------------
-
-*Drafted with EGM*
+*Historical note:* `internal/objectcas`, `internal/pgstore`, `internal/metrics`, AES-256-GCM pack encryption (`MJCE\x01`), legacy JSON manifest/index fallbacks, `QueuedExporter` (`--queued`), `PrefetchList` (`--prefetch-list`), `PersistentKernelOverlay` (`podman unshare`), and unused `BtrfsSubvol` helpers were removed to keep the local build lean (recoverable from git history if needed later).

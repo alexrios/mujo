@@ -22,6 +22,8 @@ The generated list uses one literal path per line. A failed fork cannot replace 
 
 ## Measurements
 
+> **Historical snapshot (2026-12-16):** Recorded against v0.2.3 (`ba88967`) vs `9339144`. Mentions of "queued commit" below refer to the removed `--queued` flag. For the canonical current contract, see [internal/overlay/README.md](../internal/overlay/README.md).
+
 Both hosts used the same [source subsets and selection rules](apfs-pool.md#source-trees) from Hugo, Go and TypeScript. The transferred archive had SHA-256 `57a90a1ed54d8d5b0e1b56ab4901223165477333305d1775e974d533f1ba176b`. The base commit IDs matched across hosts. Both versions used Go 1.27.5 with `CGO_ENABLED=0 go build -trimpath`.
 
 Each size used a prepared store from v0.2.3 (`ba88967`). The three modes rotated order each round. `oldbin` is v0.2.3, `current` is the candidate without layers and `layers` uses the same candidate with two directories. The first layer contains 20 small documents and a root file, and the second replaces the root file. Each fork checked visibility and precedence, wrote a marker and checked that discard removed the workspace path.
