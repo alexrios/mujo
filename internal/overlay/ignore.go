@@ -16,8 +16,7 @@ func NormalizeRelPath(raw string) string {
 		return ""
 	}
 	p := filepath.ToSlash(raw)
-	p = strings.TrimLeft(p, "/")
-	if p == "" {
+	if strings.HasPrefix(p, "/") {
 		return ""
 	}
 	p = path.Clean(p)
