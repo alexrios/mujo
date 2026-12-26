@@ -335,35 +335,3 @@ func (f *FuseOverlay) Unmount() error {
 	}
 	return nil
 }
-
-// BtrfsSubvol provides Btrfs subvolume snapshot helpers with auto-detection.
-type BtrfsSubvol struct{}
-
-func IsBtrfsDir(dir string) bool {
-	var st unix.Statfs_t
-	if err := unix.Statfs(dir, &st); err != nil {
-		return false
-	}
-	return st.Type == 0x9123683e // BTRFS_SUPER_MAGIC
-}
-
-func (BtrfsSubvol) Snapshot(base, dest string, readOnly bool) error {
-	args := []string{"subvolume", "snapshot"}
-	if readOnly {
-		args = append(args, "-r")
-	}
-	args = append(args, base, dest)
-	out, err := exec.Command("btrfs", args...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("btrfs snapshot failed: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
-}
-
-func (BtrfsSubvol) Delete(path string) error {
-	out, err := exec.Command("btrfs", "subvolume", "delete", path).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("btrfs delete failed: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
-}

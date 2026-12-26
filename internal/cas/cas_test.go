@@ -2,7 +2,6 @@ package cas_test
 
 import (
 	"bytes"
-	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,11 +9,7 @@ import (
 	"testing"
 	"time"
 
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
-
 	"mujo/internal/cas"
-	"mujo/internal/metrics"
 	"mujo/internal/overlay"
 )
 
@@ -576,13 +571,6 @@ func TestAES256GCMPackEncryptionWrongKeyAndTamper(t *testing.T) {
 	}
 	wrongKey, _ := cas.ParseEncryptKeyHex(wrongHex)
 
-	reader := sdkmetric.NewManualReader()
-	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
-	if err := metrics.SetMeterProvider(mp); err != nil {
-		t.Fatalf("SetMeterProvider: %v", err)
-	}
-
 	rep, err := store.Export(cas.ExportOptions{
 		Store: store.Dir, Branch: "main", Base: src, Compress: "zstd", EncryptKey: key,
 	})
@@ -628,23 +616,6 @@ func TestAES256GCMPackEncryptionWrongKeyAndTamper(t *testing.T) {
 	_ = os.WriteFile(packPath, packBytes, 0o644)
 	if _, err := store.RestoreWithOptions(cas.RestoreOptions{Ref: rep.Commit, Out: filepath.Join(td, "out_tamper"), EncryptKey: key}); err == nil {
 		t.Fatalf("expected GCM auth failure on tampered encrypted pack")
-	}
-
-	// Verify OpenTelemetry ManualReader collected expected instruments
-	var rm metricdata.ResourceMetrics
-	if err := reader.Collect(context.Background(), &rm); err != nil {
-		t.Fatalf("collect OTel metrics: %v", err)
-	}
-	seen := map[string]bool{}
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			seen[m.Name] = true
-		}
-	}
-	for _, want := range []string{"mujo.exports", "mujo.packs.encrypted", "mujo.restores"} {
-		if !seen[want] {
-			t.Fatalf("OTel metrics output missing %s (got %v)", want, seen)
-		}
 	}
 }
 

@@ -1,7 +1,7 @@
 # cmd/mujo
 
 ## Overview
-`cmd/mujo` is the CLI entrypoint for `mujo`. It parses subcommand flags, dispatches operations to `internal/cas`, `internal/overlay`, `internal/objectcas`, `internal/pgstore`, `internal/manifest`, and `internal/metrics`, and writes single-line JSON responses to `stdout`.
+`cmd/mujo` is the CLI entrypoint for `mujo`. It parses subcommand flags, dispatches operations to `internal/cas`, `internal/overlay`, and `internal/manifest`, and writes single-line JSON responses to `stdout`.
 
 ## Stdio protocol
 
@@ -27,12 +27,10 @@ Close stdin to finish the session. EOF drains local worker notifications and wai
   - `export` (`--store`, `--branch`, `--base`, `--upper`, `--parent`, `--chunk-kb`, `--chunker`, `--compress`, `--deltas`, `--max-delta-chain`, `--file-cache`, `--file-cache-keep-mode`, `--no-xattrs`, `--encrypt-key-hex`, `--exclude-file`) -> `[internal/cas:LocalCAS.Export]`
   - `restore` (`--store`, `--ref`, `--out`, `--prefetch-list`, `--file-cache`, `--file-cache-keep-mode`, `--readonly-base`, `--no-xattrs`, `--encrypt-key-hex`) -> `[internal/cas:LocalCAS.RestoreWithOptions]`
   - `merge` (`--store`, `--branch`, `--from`, `--policy`) -> `[internal/cas:LocalCAS.Merge]`
-  - `compact` (`--store`, `--dead-threshold`, `--encrypt-key-hex`, `--pg-dsn`) -> `[internal/cas:LocalCAS.CompactWithOptions]` and optional `[internal/pgstore:PGMetaStore.PurgeExpiredPins]`
-  - `pin` (`--store`, `--ref`, `--id`, `--ttl`, `--pg-dsn`) -> `[internal/cas:LocalCAS.PinWithTTL]` and optional `[internal/pgstore:PGMetaStore.Pin]`
-  - `renew-pin` (`--store`, `--id`, `--ttl`, `--pg-dsn`) -> `[internal/cas:LocalCAS.RenewPin]` and optional `[internal/pgstore:PGMetaStore.RenewPin]`
-  - `unpin` (`--store`, `--id`, `--pg-dsn`) -> `[internal/cas:LocalCAS.Unpin]` and optional `[internal/pgstore:PGMetaStore.Unpin]`
-  - `s3-push` (`--store`, `--branch`, `--endpoint`, `--bucket`, `--access-key`, `--secret-key`, `--sigv4`, `--pack-cache`, `--upload-workers`, `--pg-dsn`, `--parent`, `--encrypt-key-hex`) -> `[internal/objectcas:ObjectCASStore.Push]` and optional `[internal/pgstore:PGMetaStore.UpdateBranchHeadCAS]`
-  - `s3-pull` (`--store`, `--branch`, `--endpoint`, `--bucket`, `--out`, `--access-key`, `--secret-key`, `--sigv4`, `--pack-cache`, `--file-cache`, `--file-cache-keep-mode`, `--readonly-base`, `--no-xattrs`, `--pg-dsn`, `--encrypt-key-hex`) -> `[internal/objectcas:ObjectCASStore.PullAndRestoreWithOptions]`
+  - `compact` (`--store`, `--dead-threshold`, `--encrypt-key-hex`) -> `[internal/cas:LocalCAS.CompactWithOptions]`
+  - `pin` (`--store`, `--ref`, `--id`, `--ttl`) -> `[internal/cas:LocalCAS.PinWithTTL]`
+  - `renew-pin` (`--store`, `--id`, `--ttl`) -> `[internal/cas:LocalCAS.RenewPin]`
+  - `unpin` (`--store`, `--id`) -> `[internal/cas:LocalCAS.Unpin]`
   - `init` (`--store`, `--src`, `--branch`, `--lazy`) -> `LocalCAS.Export` by default or `LocalCAS.InitLazy` for a local CoW snapshot.
   - `fork` (`--store`, `--branch`, `--ws`, `--from`, `--deps`, repeatable `--overlay`) -> uses a lazy snapshot directly or restores a packed base into `<store>/bases/<commit>`, mounts `[internal/overlay:FuseOverlay]` on Linux or claims a single-use prepared tree on APFS with a synchronous clone on miss, writes `<ws>/ws.json` (`[main.go:wsMeta]`)
   - `exec` (`--ws`, `-- <cmd...>`) -> runs the command in `meta.MergedDir` with inherited stdin, stdout and stderr. Returns the child exit code or `128 + signal` for signal termination.
@@ -51,8 +49,6 @@ Close stdin to finish the session. EOF drains local worker notifications and wai
 ## Side Effects
 - Spawns subprocesses (`fuse-overlayfs`, `fusermount3`, and user commands in `exec`).
 - Reads and writes local CAS stores, workspace directories, and `<ws>/ws.json`.
-- Opens network connections to S3 HTTP endpoints (`s3-push`, `s3-pull`), PostgreSQL servers when `--pg-dsn` is supplied, and OTLP/HTTP endpoints when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
-- Initializes and flushes OpenTelemetry metrics via `[internal/metrics:Init]` and records S3 counters via `[internal/metrics:RecordS3]`.
 
 ## Verification
 - Run: `CGO_ENABLED=0 go test -v -count=1 ./cmd/mujo` (or `mise run test`)

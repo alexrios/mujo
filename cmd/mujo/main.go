@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -17,13 +16,10 @@ import (
 
 	"mujo/internal/cas"
 	"mujo/internal/manifest"
-	"mujo/internal/metrics"
-	"mujo/internal/objectcas"
 	"mujo/internal/overlay"
-	"mujo/internal/pgstore"
 )
 
-const usageText = `mujo (pure-Go, CGO_ENABLED=0): unified APFS/OverlayFS/Btrfs + packed CAS CLI
+const usageText = `mujo (pure-Go, CGO_ENABLED=0): unified APFS/OverlayFS + packed CAS CLI
 
 Core CAS subcommands:
   freeze    --upper <dir> --out <frozen_dir>
@@ -35,20 +31,13 @@ Core CAS subcommands:
             [--file-cache <dir>] [--file-cache-keep-mode] [--readonly-base] [--no-xattrs]
             [--encrypt-key-hex <64-hex>]
   merge     --store <dir> --branch <target> --from <other> [--policy fail|ours|theirs]
-  compact   --store <dir> [--dead-threshold 0.5] [--encrypt-key-hex <64-hex>] [--pg-dsn <dsn>]
-  pin       --store <dir> --ref <branch_or_commit> --id <pin_id> [--ttl 10m] [--pg-dsn <dsn>]
-  renew-pin --store <dir> --id <pin_id> [--ttl 10m] [--pg-dsn <dsn>]
-  unpin     --store <dir> --id <pin_id> [--pg-dsn <dsn>]
-
-ObjectCAS (S3 + NVMe pack cache + optional PostgreSQL pgx/v5 metadata):
-  s3-push   --store <dir> --branch <name> --endpoint <url> [--bucket layerfs-packs]
-            [--pack-cache <dir>] [--upload-workers 4] [--pg-dsn <dsn>] [--encrypt-key-hex <64-hex>]
-  s3-pull   --store <dir> --branch <name> --endpoint <url> --out <dir> [--bucket layerfs-packs]
-            [--pack-cache <dir>] [--file-cache <dir>] [--file-cache-keep-mode] [--readonly-base]
-            [--no-xattrs] [--pg-dsn <dsn>] [--encrypt-key-hex <64-hex>]
+  compact   --store <dir> [--dead-threshold 0.5] [--encrypt-key-hex <64-hex>]
+  pin       --store <dir> --ref <branch_or_commit> --id <pin_id> [--ttl 10m]
+  renew-pin --store <dir> --id <pin_id> [--ttl 10m]
+  unpin     --store <dir> --id <pin_id>
 
 Workspace lifecycle subcommands:
-  serve     --stdio  (JSON Lines: fork, discard)
+  serve     --stdio [--backend fuse|kernel|auto]  (JSON Lines: fork, exec, discard)
   init      --store <dir> --src <dir> [--branch main] [--lazy]
   fork      --store <dir> --branch <name> --ws <dir> [--from main] [--deps <dir>] [--overlay <dir> ...]
   exec      --ws <dir> -- <cmd...>
@@ -208,14 +197,6 @@ func main() {
 		die(probeUserNS())
 		return
 	}
-	rootCtx := context.Background()
-	shutdownMetrics, err := metrics.Init(rootCtx)
-	die(err)
-	defer func() {
-		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = shutdownMetrics(sctx)
-	}()
 
 	cmd := os.Args[1]
 	args := os.Args[2:]
@@ -337,109 +318,11 @@ func main() {
 			os.Exit(1)
 		}
 
-	case "s3-push":
-		fs := flag.NewFlagSet("s3-push", flag.ExitOnError)
-		storeDir := fs.String("store", "", "local store directory")
-		branch := fs.String("branch", "", "branch name")
-		endpoint := fs.String("endpoint", "", "S3 HTTP endpoint")
-		bucket := fs.String("bucket", "layerfs-packs", "S3 bucket")
-		ak := fs.String("access-key", "minioadmin", "S3 access key")
-		sk := fs.String("secret-key", "minioadmin123", "S3 secret key")
-		sigv4 := fs.Bool("sigv4", true, "sign requests with AWS SigV4")
-		packCache := fs.String("pack-cache", "", "optional NVMe pack cache directory")
-		uploadWorkers := fs.Int("upload-workers", 4, "concurrent S3 pack upload workers")
-		pgDSN := fs.String("pg-dsn", "", "optional PostgreSQL DSN for pgx/v5 metadata")
-		expectedParent := fs.String("parent", "", "optional expected branch head for PG CAS update")
-		encKeyHex := fs.String("encrypt-key-hex", "", "optional 64-hex AES-256-GCM key")
-		_ = fs.Parse(args)
-		if *storeDir == "" || *branch == "" || *endpoint == "" {
-			usage()
-		}
-		encKey, err := cas.ParseEncryptKeyHex(*encKeyHex)
-		die(err)
-		s3c := objectcas.NewS3Client(*endpoint, *bucket, *ak, *sk, *sigv4)
-		ost := objectcas.NewObjectCASStoreWithCache(*storeDir, s3c, *packCache)
-		ost.UploadWorkers = *uploadWorkers
-		if refVal, rerr := ost.Local.ResolveRef(*branch); rerr == nil && cas.IsLazyRef(refVal) {
-			_, perr := ost.Local.PromoteLazy(*branch, encKey)
-			die(perr)
-		}
-		die(ost.Push(*branch))
-		if *pgDSN != "" {
-			ctx := context.Background()
-			pg, err := pgstore.Open(ctx, *pgDSN)
-			die(err)
-			defer pg.Close()
-			commit, err := ost.Local.ResolveRef(*branch)
-			die(err)
-			if cas.IsLazyRef(commit) {
-				commit, err = ost.Local.PromoteLazy(*branch, encKey)
-				die(err)
-			}
-			expParent := *expectedParent
-			if cas.IsLazyRef(expParent) {
-				expParent, err = ost.Local.PromoteLazy(expParent, encKey)
-				die(err)
-			}
-			die(pg.RecordCommit(ctx, commit, nil, "manifests/"+commit+".json"))
-			die(pg.UpdateBranchHeadCAS(ctx, *branch, commit, expParent))
-		}
-		m := ost.Metrics()
-		metrics.RecordS3(rootCtx, m.S3Heads, m.S3Gets, m.S3Puts, m.CacheHits, m.CacheMisses)
-		emitJSON(m)
-
-	case "s3-pull":
-		fs := flag.NewFlagSet("s3-pull", flag.ExitOnError)
-		storeDir := fs.String("store", "", "local store directory")
-		branch := fs.String("branch", "", "branch name")
-		endpoint := fs.String("endpoint", "", "S3 HTTP endpoint")
-		bucket := fs.String("bucket", "layerfs-packs", "S3 bucket")
-		out := fs.String("out", "", "restore output directory")
-		ak := fs.String("access-key", "minioadmin", "S3 access key")
-		sk := fs.String("secret-key", "minioadmin123", "S3 secret key")
-		sigv4 := fs.Bool("sigv4", true, "sign requests with AWS SigV4")
-		packCache := fs.String("pack-cache", "", "optional NVMe pack cache directory")
-		fileCache := fs.String("file-cache", "", "optional local immutable file CAS cache dir")
-		fileCacheKeepMode := fs.Bool("file-cache-keep-mode", false, "preserve file mode in --file-cache")
-		readonlyBase := fs.Bool("readonly-base", false, "use O(1) hardlink from --file-cache")
-		noXattrs := fs.Bool("no-xattrs", false, "skip user.* xattr restore")
-		pgDSN := fs.String("pg-dsn", "", "optional PostgreSQL DSN for pgx/v5 metadata")
-		encKeyHex := fs.String("encrypt-key-hex", "", "optional 64-hex AES-256-GCM key")
-		_ = fs.Parse(args)
-		if *storeDir == "" || *branch == "" || *endpoint == "" || *out == "" {
-			usage()
-		}
-		encKey, err := cas.ParseEncryptKeyHex(*encKeyHex)
-		die(err)
-		if *pgDSN != "" {
-			ctx := context.Background()
-			pg, err := pgstore.Open(ctx, *pgDSN)
-			die(err)
-			_, err = pg.Queries.GetBranch(ctx, *branch)
-			pg.Close()
-			die(err)
-		}
-		s3c := objectcas.NewS3Client(*endpoint, *bucket, *ak, *sk, *sigv4)
-		ost := objectcas.NewObjectCASStoreWithCache(*storeDir, s3c, *packCache)
-		rep, err := ost.PullAndRestoreWithOptions(*branch, cas.RestoreOptions{
-			Out:               *out,
-			FileCache:         *fileCache,
-			FileCacheKeepMode: *fileCacheKeepMode,
-			ReadonlyBase:      *readonlyBase,
-			NoXattrs:          *noXattrs,
-			EncryptKey:        encKey,
-		})
-		die(err)
-		m := ost.Metrics()
-		metrics.RecordS3(rootCtx, m.S3Heads, m.S3Gets, m.S3Puts, m.CacheHits, m.CacheMisses)
-		emitJSON(map[string]any{"restore": rep, "objectcas": m})
-
 	case "compact":
 		fs := flag.NewFlagSet("compact", flag.ExitOnError)
 		storeDir := fs.String("store", "", "store directory")
 		threshold := fs.Float64("dead-threshold", 0.5, "dead byte ratio threshold")
 		encKeyHex := fs.String("encrypt-key-hex", "", "optional 64-hex AES-256-GCM key")
-		pgDSN := fs.String("pg-dsn", "", "optional PostgreSQL DSN to also purge expired PG pins")
 		_ = fs.Parse(args)
 		if *storeDir == "" {
 			usage()
@@ -448,15 +331,6 @@ func main() {
 		die(err)
 		rep, err := cas.NewLocalCAS(*storeDir).CompactWithOptions(*threshold, encKey)
 		die(err)
-		if *pgDSN != "" {
-			ctx := context.Background()
-			pg, err := pgstore.Open(ctx, *pgDSN)
-			die(err)
-			n, err := pg.PurgeExpiredPins(ctx)
-			pg.Close()
-			die(err)
-			rep.ExpiredPinsPurged += uint64(n)
-		}
 		emitJSON(rep)
 
 	case "pin":
@@ -465,7 +339,6 @@ func main() {
 		ref := fs.String("ref", "", "branch or commit hash")
 		id := fs.String("id", "", "pin id")
 		ttlStr := fs.String("ttl", "10m", "pin lease TTL duration (e.g. 1s, 5m)")
-		pgDSN := fs.String("pg-dsn", "", "optional PostgreSQL DSN")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *ref == "" || *id == "" {
 			usage()
@@ -474,13 +347,6 @@ func main() {
 		die(err)
 		rec, err := cas.NewLocalCAS(*storeDir).PinWithTTL(*ref, *id, ttl)
 		die(err)
-		if *pgDSN != "" {
-			ctx := context.Background()
-			pg, err := pgstore.Open(ctx, *pgDSN)
-			die(err)
-			die(pg.Pin(ctx, rec.ID, rec.Commit, rec.Packs, ttl))
-			pg.Close()
-		}
 		emitJSON(rec)
 
 	case "renew-pin":
@@ -488,7 +354,6 @@ func main() {
 		storeDir := fs.String("store", "", "store directory")
 		id := fs.String("id", "", "pin id")
 		ttlStr := fs.String("ttl", "10m", "new lease TTL duration")
-		pgDSN := fs.String("pg-dsn", "", "optional PostgreSQL DSN")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *id == "" {
 			usage()
@@ -497,33 +362,17 @@ func main() {
 		die(err)
 		rec, err := cas.NewLocalCAS(*storeDir).RenewPin(*id, ttl)
 		die(err)
-		if *pgDSN != "" {
-			ctx := context.Background()
-			pg, err := pgstore.Open(ctx, *pgDSN)
-			die(err)
-			_, err = pg.RenewPin(ctx, *id, ttl)
-			pg.Close()
-			die(err)
-		}
 		emitJSON(rec)
 
 	case "unpin":
 		fs := flag.NewFlagSet("unpin", flag.ExitOnError)
 		storeDir := fs.String("store", "", "store directory")
 		id := fs.String("id", "", "pin id")
-		pgDSN := fs.String("pg-dsn", "", "optional PostgreSQL DSN")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *id == "" {
 			usage()
 		}
 		die(cas.NewLocalCAS(*storeDir).Unpin(*id))
-		if *pgDSN != "" {
-			ctx := context.Background()
-			pg, err := pgstore.Open(ctx, *pgDSN)
-			die(err)
-			die(pg.Unpin(ctx, *id))
-			pg.Close()
-		}
 		emitJSON(map[string]any{"ok": true})
 
 	case "init":

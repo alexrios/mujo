@@ -56,29 +56,21 @@ Systems that place a FUSE daemon and database directly on the filesystem hot pat
 
 *Editable source: [mujo-architecture.excalidraw](../diagrams/mujo-architecture.excalidraw) ([SVG](../diagrams/mujo-architecture.svg)).*
 
-`mujo` is structured into seven internal packages behind a single CLI entrypoint (`cmd/mujo`):
+`mujo` is structured into four internal packages behind a single CLI entrypoint (`cmd/mujo`):
 
 ```mermaid
 flowchart TD
     CLI["cmd/mujo (CLI, serve --stdio, Lifecycle)"]
-    OV["internal/overlay (Freeze, FuseOverlay, KernelOverlay, BtrfsSubvol, APFS)"]
+    OV["internal/overlay (Freeze, FuseOverlay, KernelOverlay, APFS)"]
     REF["internal/reflink (APFS clonefile / Linux FICLONE)"]
     CAS["internal/cas (LocalCAS, FastCDC, MJCM/MJCI/MJCE, XOR Deltas, Merge, Compact, Lazy)"]
-    OBJ["internal/objectcas (S3Client SigV4, PackCacheDir, ObjectCASStore)"]
-    PG["internal/pgstore (pgx/v5 + sqlc: branches, commits, packs, reader_pins)"]
     MAN["internal/manifest (Deterministic SHA-256 Tree Verification)"]
-    MET["internal/metrics (OpenTelemetry SDK & OTLP/HTTP -> otelcol)"]
 
     CLI --> OV
     CLI --> CAS
-    CLI --> OBJ
-    CLI --> PG
     CLI --> MAN
-    CLI --> MET
     OV --> REF
     CAS --> OV
-    CAS --> MET
-    OBJ --> CAS
 ```
 
 ### Data Flow & Storage Formats
@@ -145,12 +137,12 @@ flowchart TD
 
 ## Detailed Implementation Plan
 
-All core packages are implemented and verified in the `mujo` repository:
+All active local packages are implemented and verified in the `mujo` repository:
 
-1. `internal/cas/` — `LocalCAS`, FastCDC, `MJCM`/`MJCI`/`MJCE` codecs, XOR deltas, 3-way merge, TTL pins, compaction, queued exporter.
-2. `internal/objectcas/` — `S3Client` (SigV4), `ObjectCASStore` with `PackCacheDir` and concurrent pack upload, `LocalHTTPServer`.
-3. `internal/pgstore/` — `schema.sql`, `queries.sql`, `sqlc`-generated `pgx/v5` bindings, `PGMetaStore`.
-4. `internal/overlay/`, `internal/reflink/`, `internal/manifest/`, `internal/metrics/`, `cmd/mujo/` — CoW workspace backends, single-file reflink helpers, deterministic SHA-256 tree verification, OpenTelemetry OTLP metrics, CLI, and `serve --stdio`.
+1. `internal/cas/` — `LocalCAS`, FastCDC, `MJCM`/`MJCI`/`MJCE` codecs, XOR deltas, 3-way merge, TTL pins, compaction, lazy snapshots, queued exporter.
+2. `internal/overlay/`, `internal/reflink/`, `internal/manifest/`, `cmd/mujo/` — CoW workspace backends, single-file reflink helpers, deterministic SHA-256 tree verification, CLI, and `serve --stdio`.
+
+*Historical note:* `internal/objectcas`, `internal/pgstore`, `internal/metrics`, and unused `BtrfsSubvol` helpers were removed to keep the default local build lean (recoverable from git history if multi-host sync or OTLP export is needed later).
 
 ### Verification Plan
 

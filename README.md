@@ -200,12 +200,9 @@ See [pool and discard measurements](docs/apfs-pool.md) and the [original APFS me
 ### Dependencies
 
 - **Runtime**:
-  - macOS with APFS, or Linux with `fuse-overlayfs` + `fusermount3` (default CLI), unprivileged kernel `overlayfs` inside `mujo serve --stdio --backend kernel` (pure Go `CLONE_NEWUSER | CLONE_NEWNS`, no `podman` or `sudo`), or a Btrfs mount (`btrfs-progs`).
-  - Optional (shared mode): PostgreSQL 16+ and any S3-compatible object store (AWS S3, R2, MinIO).
-  - Optional (observability): an OpenTelemetry Collector (`otelcol`) reachable via `OTEL_EXPORTER_OTLP_ENDPOINT`.
+  - macOS with APFS, or Linux with `fuse-overlayfs` + `fusermount3` (default CLI), or unprivileged kernel `overlayfs` inside `mujo serve --stdio --backend kernel` (pure Go `CLONE_NEWUSER | CLONE_NEWNS`, no `podman` or `sudo`).
 - **Build & Development**:
   - Go 1.27+ and `mise`. Both `mise run build` and `mise run test` are 100% pure Go (`CGO_ENABLED=0`) and require no C compiler.
-  - Optional: `sqlc` v1.31.1 (invoked automatically via `mise run sqlc` when editing SQL queries).
   - Optional: `gcc` or `zig` is only needed if running `mise run test-race` (`go test -race`), because Go's race detector requires CGO.
 
 ### Developers and Maintainers
@@ -219,12 +216,9 @@ mujo/
 ├── cmd/mujo/            # CLI entrypoint & end-to-end lifecycle tests
 ├── internal/
 │   ├── cas/             # LocalCAS, FastCDC, MJCM/MJCI binary codecs, XOR deltas, AES-256-GCM, 3-way merge
-│   ├── objectcas/       # S3 SigV4 client, NVMe pack cache, concurrent push, LocalHTTPServer
-│   ├── pgstore/         # PostgreSQL pgx/v5 + sqlc schema, queries, generated code, PGMetaStore
-│   ├── overlay/         # APFS clones, Freeze, FuseOverlay, KernelOverlay, BtrfsSubvol
+│   ├── overlay/         # APFS clones, Freeze, FuseOverlay, KernelOverlay
 │   ├── reflink/         # Cross-platform single-file CoW clone helpers (APFS / FICLONE)
-│   ├── manifest/        # Deterministic SHA-256 tree manifest hashing & verification
-│   └── metrics/         # OpenTelemetry SDK instruments (mujo.*) & OTLP/HTTP export to otelcol
+│   └── manifest/        # Deterministic SHA-256 tree manifest hashing & verification
 ├── hooks/               # SessionStart/Stop & SubagentStart/Stop auto-isolation hooks
 ├── plugins/antigravity/ # Antigravity plugin manifest (plugin.json + hooks.json)
 ├── skills/mujo/         # Portable agent skill (SKILL.md)
@@ -241,13 +235,8 @@ mise run vet        # go vet ./...
 mise run test       # CGO_ENABLED=0 go test -v -count=1 ./...
 mise run test-race  # go test -race -count=1 ./... (optional; requires gcc or zig cc)
 mise run bench      # CGO_ENABLED=0 go test -run=^$ -bench=. -benchmem ./internal/cas
-mise run sqlc       # regenerate internal/pgstore/{db,models,queries.sql}.go
 mise run clean      # rm -rf bin/
 ```
-
-#### Updating PostgreSQL Queries
-
-Edit `internal/pgstore/schema.sql` or `internal/pgstore/queries.sql` and run `mise run sqlc`. Never hand-edit the generated `db.go`, `models.go`, or `queries.sql.go` files.
 
 #### Core Invariants
 
@@ -261,7 +250,7 @@ Edit `internal/pgstore/schema.sql` or `internal/pgstore/queries.sql` and run `mi
 | Area | Document | Summary |
 |---|---|---|
 | CLI Entrypoints | [./cmd/README.md](./cmd/README.md) | Executable entrypoints (`cmd/mujo`) |
-| Core Packages | [./internal/README.md](./internal/README.md) | Package contracts for `cas`, `objectcas`, `pgstore`, `overlay`, `manifest`, `metrics` |
+| Core Packages | [./internal/README.md](./internal/README.md) | Package contracts for `cas`, `overlay`, `reflink`, `manifest` |
 | Design Index | [./docs/designs/SITEMAP.md](./docs/designs/SITEMAP.md) | Registry of architecture and design documents |
 | Architecture | [./docs/designs/mujo-architecture.md](./docs/designs/mujo-architecture.md) | System design, diagrams, alternatives considered, and invariants |
 | Agent Skill | [./skills/mujo/SKILL.md](./skills/mujo/SKILL.md) | Portable agent skill for parallel workspaces, 3-way merge, and checkpoints |

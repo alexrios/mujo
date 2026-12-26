@@ -1,7 +1,6 @@
 package cas
 
 import (
-	"context"
 	"crypto/cipher"
 	"encoding/hex"
 	"encoding/json"
@@ -22,7 +21,6 @@ import (
 	"github.com/zeebo/blake3"
 	"golang.org/x/sys/unix"
 
-	"mujo/internal/metrics"
 	"mujo/internal/overlay"
 	"mujo/internal/reflink"
 )
@@ -828,8 +826,7 @@ func (s *LocalCAS) exportLocked(opts ExportOptions, writeRef bool) (*ExportRepor
 		// never mutates packs, manifests, or branch refs.
 		if opts.Parent != "" && currentHead != "" && currentHead != opts.Parent {
 			if s.peekPromotedLazy(currentHead) != s.peekPromotedLazy(opts.Parent) {
-				metrics.RecordCASConflict(context.Background())
-				return nil, fmt.Errorf("conflict: branch %q head is %q, expected parent %q", opts.Branch, currentHead, opts.Parent)
+					return nil, fmt.Errorf("conflict: branch %q head is %q, expected parent %q", opts.Branch, currentHead, opts.Parent)
 			}
 		}
 		if IsLazyRef(currentHead) {
@@ -847,7 +844,6 @@ func (s *LocalCAS) exportLocked(opts ExportOptions, writeRef bool) (*ExportRepor
 			opts.Parent = promoted
 		}
 		if opts.Parent != "" && currentHead != "" && currentHead != opts.Parent {
-			metrics.RecordCASConflict(context.Background())
 			return nil, fmt.Errorf("conflict: branch %q head is %q, expected parent %q", opts.Branch, currentHead, opts.Parent)
 		}
 	}
@@ -1245,8 +1241,7 @@ func (s *LocalCAS) exportLocked(opts ExportOptions, writeRef bool) (*ExportRepor
 					return err
 				}
 				toWrite = encBuf
-				metrics.RecordEncryptedPack(context.Background())
-			}
+				}
 			if err := atomicWrite(packPath, toWrite); err != nil {
 				return err
 			}
@@ -1329,7 +1324,6 @@ func (s *LocalCAS) exportLocked(opts ExportOptions, writeRef bool) (*ExportRepor
 
 	elapsed := time.Since(t0)
 	bRead := bytesRead.Load()
-	metrics.RecordExport(context.Background(), bRead, bytesWritten, elapsed)
 
 	return &ExportReport{
 		Commit:       commitHash,
@@ -1720,7 +1714,6 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 
 	elapsed := time.Since(t0)
 	bRest := bytesRestored.Load()
-	metrics.RecordRestore(context.Background(), bRest, cacheHits.Load(), cacheMisses.Load(), elapsed)
 
 	return &RestoreReport{
 		Commit:               commit,
@@ -2015,7 +2008,6 @@ func (s *LocalCAS) CompactWithOptions(deadThreshold float64, encryptKey []byte) 
 				return nil, err
 			}
 			toWrite = encBytes
-			metrics.RecordEncryptedPack(context.Background())
 		}
 		if err := atomicWrite(filepath.Join(s.Dir, "packs", newPID+".pack"), toWrite); err != nil {
 			return nil, err
@@ -2063,7 +2055,6 @@ func (s *LocalCAS) CompactWithOptions(deadThreshold float64, encryptKey []byte) 
 	lazyDeleted := s.cleanLazySnapshotsLocked(liveLazyIDs)
 
 	elapsed := time.Since(t0)
-	metrics.RecordCompact(context.Background(), expiredPinsPurged, elapsed)
 
 	return &CompactReport{
 		PacksBefore:          packsBefore,

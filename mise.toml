@@ -30,17 +30,6 @@ run = "CGO_ENABLED=0 go test -run=^$ -bench=. -benchmem -count=3 ./internal/cas"
 description = "Run go vet static analysis"
 run = "go vet ./..."
 
-[tasks.sqlc]
-description = "Regenerate PostgreSQL pgx/v5 queries with sqlc"
-dir = "internal/pgstore"
-run = '''
-if command -v sqlc >/dev/null 2>&1; then
-  sqlc generate
-else
-  go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 generate
-fi
-'''
-
 [tasks.clean]
 description = "Remove compiled binaries"
 run = "rm -rf bin/"
