@@ -487,11 +487,6 @@ func TestMJCMBinaryManifestAndNoXattrsAndKeepMode(t *testing.T) {
 	if !bytes.HasPrefix(manRaw, []byte{'M', 'J', 'C', 'M', 1}) {
 		t.Fatalf("expected MJCM\\x01 binary manifest header, got %q", manRaw[:min(8, len(manRaw))])
 	}
-	// Verify legacy JSON decode still works
-	leg, err := cas.DecodeManifest([]byte(`{"parent":"p0","entries":{"a.txt":{"t":"F","mode":420,"size":3}}}`))
-	if err != nil || leg.Parent != "p0" || leg.Entries["a.txt"].Size != 3 {
-		t.Fatalf("legacy JSON manifest decode failed: %+v %v", leg, err)
-	}
 
 	out := filepath.Join(td, "out")
 	rrep, err := store.RestoreWithOptions(cas.RestoreOptions{
@@ -552,70 +547,6 @@ func TestPinTTLExpiryAndRenewPin(t *testing.T) {
 	cr2, err := store.Compact(0.5)
 	if err != nil || cr2.ExpiredPinsPurged != 1 || cr2.PacksDeleted < 1 {
 		t.Fatalf("expected expired pin purge + pack deletion, got %+v err=%v", cr2, err)
-	}
-}
-
-func TestAES256GCMPackEncryptionWrongKeyAndTamper(t *testing.T) {
-	td := t.TempDir()
-	store := cas.NewLocalCAS(filepath.Join(td, "store"))
-	src := filepath.Join(td, "src")
-	_ = os.MkdirAll(src, 0o755)
-	payload := bytes.Repeat([]byte("secret-agent-source-code-0123456789\n"), 2000)
-	_ = os.WriteFile(filepath.Join(src, "secret.txt"), payload, 0o644)
-
-	keyHex := "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-	wrongHex := "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
-	key, err := cas.ParseEncryptKeyHex(keyHex)
-	if err != nil {
-		t.Fatalf("parse key: %v", err)
-	}
-	wrongKey, _ := cas.ParseEncryptKeyHex(wrongHex)
-
-	rep, err := store.Export(cas.ExportOptions{
-		Store: store.Dir, Branch: "main", Base: src, Compress: "zstd", EncryptKey: key,
-	})
-	if err != nil {
-		t.Fatalf("encrypted export: %v", err)
-	}
-
-	// Verify pack on disk starts with MJCE\x01 magic and does NOT contain plaintext
-	packs, _ := os.ReadDir(filepath.Join(store.Dir, "packs"))
-	if len(packs) == 0 {
-		t.Fatalf("expected encrypted packfile")
-	}
-	packPath := filepath.Join(store.Dir, "packs", packs[0].Name())
-	packBytes, _ := os.ReadFile(packPath)
-	if !cas.IsEncryptedPack(packBytes) {
-		t.Fatalf("expected MJCE\\x01 encrypted pack header")
-	}
-	if bytes.Contains(packBytes, []byte("secret-agent-source-code")) {
-		t.Fatalf("plaintext leaked in encrypted packfile")
-	}
-
-	// Correct key restores with exact byte parity
-	outOK := filepath.Join(td, "out_ok")
-	if _, err := store.RestoreWithOptions(cas.RestoreOptions{Ref: rep.Commit, Out: outOK, EncryptKey: key}); err != nil {
-		t.Fatalf("restore with correct key: %v", err)
-	}
-	if got, _ := os.ReadFile(filepath.Join(outOK, "secret.txt")); !bytes.Equal(got, payload) {
-		t.Fatalf("decrypted content mismatch")
-	}
-
-	// Wrong key must fail
-	if _, err := store.RestoreWithOptions(cas.RestoreOptions{Ref: rep.Commit, Out: filepath.Join(td, "out_wrong"), EncryptKey: wrongKey}); err == nil {
-		t.Fatalf("expected error restoring with wrong AES-256 key")
-	}
-
-	// Missing key must fail
-	if _, err := store.RestoreWithOptions(cas.RestoreOptions{Ref: rep.Commit, Out: filepath.Join(td, "out_nokey")}); err == nil {
-		t.Fatalf("expected error restoring encrypted pack without key")
-	}
-
-	// 1-bit tamper in ciphertext must fail GCM authentication
-	packBytes[len(packBytes)-1] ^= 0x01
-	_ = os.WriteFile(packPath, packBytes, 0o644)
-	if _, err := store.RestoreWithOptions(cas.RestoreOptions{Ref: rep.Commit, Out: filepath.Join(td, "out_tamper"), EncryptKey: key}); err == nil {
-		t.Fatalf("expected GCM auth failure on tampered encrypted pack")
 	}
 }
 

@@ -308,25 +308,6 @@ func TestInitLazyNestedBranchCompactProtectionAndConflictAndEncryption(t *testin
 	if resolved, err := st.ResolveRef(lr.Commit); err != nil || cas.IsLazyRef(resolved) {
 		t.Fatalf("expected raw %s to remain resolvable via .promoted, got %q err=%v", lr.Commit, resolved, err)
 	}
-
-	// 4) MUJO_ENCRYPT_KEY must be honored during lazy promotion.
-	encStoreDir := filepath.Join(td, "enc_store")
-	t.Setenv("MUJO_ENCRYPT_KEY", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
-	encSt := cas.NewLocalCAS(encStoreDir)
-	if _, err := encSt.InitLazy(src, "enc-main"); err != nil {
-		t.Fatalf("InitLazy enc-main: %v", err)
-	}
-	if _, err := encSt.Pin("enc-main", "p-enc"); err != nil {
-		t.Fatalf("Pin enc-main: %v", err)
-	}
-	encPacks, _ := os.ReadDir(filepath.Join(encStoreDir, "packs"))
-	if len(encPacks) == 0 {
-		t.Fatalf("expected encrypted pack after promotion")
-	}
-	packBytes, _ := os.ReadFile(filepath.Join(encStoreDir, "packs", encPacks[0].Name()))
-	if !cas.IsEncryptedPack(packBytes) {
-		t.Fatalf("expected promoted pack to be encrypted (MJCE\\x01) when MUJO_ENCRYPT_KEY is set")
-	}
 }
 
 func TestInvalidLazyBranchAndNestedStore(t *testing.T) {

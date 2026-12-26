@@ -256,7 +256,7 @@ func TestOverlayIntegrity(t *testing.T) {
 		}
 	}
 	must(os.Remove(path("ws/merged/b")))
-	run("commit", "--ws", "ws", "--exclude-file", "excludes", "--queued")
+	run("commit", "--ws", "ws", "--exclude-file", "excludes")
 	run("restore", "--store", "store", "--ref", "test", "--out", "out")
 	check("out/Keep", "base")
 	check("out/c", "original")

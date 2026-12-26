@@ -296,11 +296,7 @@ func restoreBase(st *cas.LocalCAS, commit, path string) error {
 		return err
 	}
 	defer overlay.RemoveAllForce(tmp)
-	key, err := cas.ParseEncryptKeyHex("")
-	if err != nil {
-		return err
-	}
-	if _, err = st.RestoreWithOptions(cas.RestoreOptions{Ref: commit, Out: tmp, EncryptKey: key}); err != nil {
+	if _, err = st.RestoreWithOptions(cas.RestoreOptions{Ref: commit, Out: tmp}); err != nil {
 		return err
 	}
 	if err = os.Rename(tmp, path); err != nil {

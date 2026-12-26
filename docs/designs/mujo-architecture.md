@@ -23,7 +23,7 @@ Systems that place a FUSE daemon and database directly on the filesystem hot pat
 *   Deliver a single static binary (`CGO_ENABLED=0`, zero shared-library dependencies) for Linux and macOS covering local and distributed workspace lifecycles, plus a persistent `mujo serve --stdio` session server.
 *   Bypass all CAS and database I/O for discarded attempts (`umount + rm -rf`).
 *   Preserve strict POSIX semantics on export and restore: file bytes, directories, permissions, symlinks, hardlink groups, OverlayFS whiteouts and opaque directories, sparse files (`SEEK_DATA`/`SEEK_HOLE`), and `user.*` extended attributes (`--no-xattrs` opt-in).
-*   Support crash-safe atomic branch-head updates (local `flock` + `fsync` + `rename`, or PostgreSQL compare-and-swap via `pgx/v5` + `sqlc`), bounded XOR delta chains (max depth 4), optional AES-256-GCM pack encryption (`MJCE\x01`), 3-way LCA branch merging, and TTL-based reader pins immune to online pack compaction.
+*   Support crash-safe atomic branch-head updates (local `flock` + `fsync` + `rename`), bounded XOR delta chains (max depth 4), 3-way LCA branch merging, and TTL-based reader pins immune to online pack compaction.
 *   Maintain a clean, race-free Go codebase (`mise run test` and `mise run test-race` pass with zero data races).
 
 ## Non-Goals
@@ -47,7 +47,7 @@ Systems that place a FUSE daemon and database directly on the filesystem hot pat
 ### CUJ 2: Commit, 3-Way Merge, and Cross-Host Restore (~10% Retained)
 
 *   **Given**: Two sibling workspaces forked from `main` that modify disjoint paths.
-*   **When**: Both agents run `mujo commit --queued --deltas`, `mujo merge --branch main --from <branch> --policy fail`, `mujo s3-push --pg-dsn <dsn>`, and a fresh worker runs `mujo s3-pull --pg-dsn <dsn> --file-cache <fcache> --readonly-base`.
+*   **When**: Both agents run `mujo commit --deltas`, `mujo merge --branch main --from <branch> --policy fail`, and another local worker restores via `mujo restore --ref main --file-cache <fcache> --readonly-base`.
 *   **Then**: `freeze` captures an immutable generation before background export, 3-way LCA merge produces a deterministic merged commit, `s3-push` uploads only new 4 MiB packs before advancing the remote ref, and `s3-pull` restores an identical tree verified by `mujo verify`.
 
 ## Technical Plan (Architecture)
@@ -63,7 +63,7 @@ flowchart TD
     CLI["cmd/mujo (CLI, serve --stdio, Lifecycle)"]
     OV["internal/overlay (Freeze, FuseOverlay, KernelOverlay, APFS)"]
     REF["internal/reflink (APFS clonefile / Linux FICLONE)"]
-    CAS["internal/cas (LocalCAS, FastCDC, MJCM/MJCI/MJCE, XOR Deltas, Merge, Compact, Lazy)"]
+    CAS["internal/cas (LocalCAS, FastCDC, MJCM/MJCI, XOR Deltas, Merge, Compact, Lazy)"]
     MAN["internal/manifest (Deterministic SHA-256 Tree Verification)"]
 
     CLI --> OV
@@ -82,8 +82,8 @@ flowchart TD
 2. **Local CAS (`internal/cas`)**:
    - Files `< 128 KiB` are chunked directly; files `>= 128 KiB` use Gear-hash FastCDC (`16 KiB` min / `64 KiB` target / `256 KiB` max) with 32-byte BLAKE3 digests (`[digest.go:Digest]`).
    - Optional XOR deltas (`[delta.go:EncodeXORDelta]`) are bounded to `MaxDeltaChain = 4` and accepted only when the encoded delta is `< 85%` of the standalone encoded chunk.
-   - Chunks are packed into `4 MiB` packfiles (`packs/<id>.pack`), optionally encrypted with AES-256-GCM (`MJCE\x01` + 12-byte nonce + tag).
-   - Manifests (`MJCM\x01` + Zstd) and chunk indexes (`MJCI\x01` + Zstd) use compact binary framing with transparent fallback to legacy JSON.
+   - Chunks are packed into `4 MiB` packfiles (`packs/<id>.pack`).
+   - Manifests (`MJCM\x01` + Zstd) and chunk indexes (`MJCI\x01` + Zstd) use compact binary framing.
    - Restore shards regular files by parent directory across `GOMAXPROCS` workers using `unix.Openat`, skipping `fchmod` when `umask` matches, and linking immutable files from `--file-cache` when `--readonly-base` is set.
 3. **Distributed Sync (`internal/objectcas`, `internal/pgstore`)**:
    - `ObjectCASStore.Push` checks `knownPacks` and `S3.Head` across concurrent workers, uploads only missing packs, then writes manifest, index, and branch ref.
@@ -142,7 +142,7 @@ All active local packages are implemented and verified in the `mujo` repository:
 1. `internal/cas/` — `LocalCAS`, FastCDC, `MJCM`/`MJCI`/`MJCE` codecs, XOR deltas, 3-way merge, TTL pins, compaction, lazy snapshots, queued exporter.
 2. `internal/overlay/`, `internal/reflink/`, `internal/manifest/`, `cmd/mujo/` — CoW workspace backends, single-file reflink helpers, deterministic SHA-256 tree verification, CLI, and `serve --stdio`.
 
-*Historical note:* `internal/objectcas`, `internal/pgstore`, `internal/metrics`, and unused `BtrfsSubvol` helpers were removed to keep the default local build lean (recoverable from git history if multi-host sync or OTLP export is needed later).
+*Historical note:* `internal/objectcas`, `internal/pgstore`, `internal/metrics`, AES-256-GCM pack encryption (`MJCE\x01`), legacy JSON manifest/index fallbacks, `QueuedExporter`, `PrefetchList`, and unused `BtrfsSubvol` helpers were removed to keep the local build lean (recoverable from git history if needed later).
 
 ### Verification Plan
 

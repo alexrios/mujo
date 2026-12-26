@@ -16,4 +16,4 @@
 - Read-only filesystem walk (`filepath.WalkDir`, `os.Lstat`, `os.Readlink`, `os.Open`). Performs no writes, network calls, or lock acquisitions.
 
 ## Verification
-- Run: `CGO_ENABLED=0 go test -v -count=1 ./internal/objectcas ./cmd/mujo` (or `mise run test`)
+- Run: `CGO_ENABLED=0 go test -v -count=1 ./cmd/mujo` (or `mise run test`)

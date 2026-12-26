@@ -1,7 +1,6 @@
 package cas
 
 import (
-	"crypto/cipher"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -136,19 +135,16 @@ type ExportOptions struct {
 	FileCache         string // optional local immutable file CAS cache
 	FileCacheKeepMode bool
 	NoXattrs          bool
-	EncryptKey        []byte              // optional 32-byte AES-256-GCM key
 	ExcludePaths      map[string]struct{} // optional POSIX relative paths to omit from export
 }
 
 type RestoreOptions struct {
 	Ref               string
 	Out               string
-	PrefetchList      string
 	FileCache         string
 	FileCacheKeepMode bool
 	ReadonlyBase      bool
 	NoXattrs          bool
-	EncryptKey        []byte // optional 32-byte AES-256-GCM key
 }
 
 type ExportReport struct {
@@ -319,15 +315,6 @@ func (s *LocalCAS) Branches() (map[string]string, error) {
 	return res, err
 }
 
-type sharedDecryptedPacks struct {
-	mu    sync.RWMutex
-	packs map[string][]byte
-}
-
-func newSharedDecryptedPacks() *sharedDecryptedPacks {
-	return &sharedDecryptedPacks{packs: make(map[string][]byte)}
-}
-
 // Reserve a third of the descriptor limit each for directories and packs.
 // Leave room for concurrent file copies, open stores and the Go runtime.
 func descriptorBudget() (dirs, workers, packsPerWorker int) {
@@ -355,46 +342,21 @@ func openParentDirs(root string, dirs map[string]struct{}, limit int) map[string
 }
 
 type packReaderCache struct {
-	maxFiles   int
-	dir        string
-	encryptKey []byte
-	gcm        cipher.AEAD
-	files      map[string]*os.File
-	shared     *sharedDecryptedPacks
+	maxFiles int
+	dir      string
+	files    map[string]*os.File
 }
 
-func newPackReaderCache(dir string, encryptKey []byte) *packReaderCache {
-	return newPackReaderCacheShared(dir, encryptKey, newSharedDecryptedPacks())
-}
-
-func newPackReaderCacheShared(dir string, encryptKey []byte, shared *sharedDecryptedPacks) *packReaderCache {
-	var gcm cipher.AEAD
-	if len(encryptKey) == 32 {
-		gcm, _ = newPackGCM(encryptKey)
-	}
+func newPackReaderCache(dir string) *packReaderCache {
 	_, _, maxFiles := descriptorBudget()
 	return &packReaderCache{
-		maxFiles:   maxFiles,
-		dir:        dir,
-		encryptKey: encryptKey,
-		gcm:        gcm,
-		files:      make(map[string]*os.File),
-		shared:     shared,
+		maxFiles: maxFiles,
+		dir:      dir,
+		files:    make(map[string]*os.File),
 	}
 }
 
 func (p *packReaderCache) readAt(packID string, dst []byte, offset uint64) error {
-	p.shared.mu.RLock()
-	plain, ok := p.shared.packs[packID]
-	p.shared.mu.RUnlock()
-	if ok {
-		end := int(offset) + len(dst)
-		if end > len(plain) {
-			return fmt.Errorf("corruption: offset out of bounds in encrypted pack %s", packID)
-		}
-		copy(dst, plain[offset:end])
-		return nil
-	}
 	f, ok := p.files[packID]
 	if !ok {
 		if len(p.files) >= p.maxFiles {
@@ -409,34 +371,6 @@ func (p *packReaderCache) readAt(packID string, dst []byte, offset uint64) error
 		f, err = os.Open(path)
 		if err != nil {
 			return fmt.Errorf("corruption: missing pack %s: %w", packID, err)
-		}
-		var magic [5]byte
-		n, _ := f.ReadAt(magic[:], 0)
-		if n == 5 && IsEncryptedPack(magic[:]) {
-			info, serr := f.Stat()
-			if serr != nil {
-				_ = f.Close()
-				return fmt.Errorf("corruption: stat encrypted pack %s: %w", packID, serr)
-			}
-			raw := make([]byte, info.Size())
-			_, rerr := io.ReadFull(f, raw)
-			_ = f.Close()
-			if rerr != nil {
-				return fmt.Errorf("corruption: read encrypted pack %s: %w", packID, rerr)
-			}
-			plain, derr := DecryptPackInPlace(raw, p.gcm)
-			if derr != nil {
-				return derr
-			}
-			p.shared.mu.Lock()
-			p.shared.packs[packID] = plain
-			p.shared.mu.Unlock()
-			end := int(offset) + len(dst)
-			if end > len(plain) {
-				return fmt.Errorf("corruption: offset out of bounds in encrypted pack %s", packID)
-			}
-			copy(dst, plain[offset:end])
-			return nil
 		}
 		p.files[packID] = f
 	}
@@ -490,7 +424,7 @@ func (s *LocalCAS) readChunkRawInto(idx *StoreIndex, digest Digest, dec *zstd.De
 				return nil, err
 			}
 		} else {
-			tmpCache := newPackReaderCache(s.Dir, nil)
+			tmpCache := newPackReaderCache(s.Dir)
 			err := tmpCache.readAt(loc.PackID, buf, loc.Offset)
 			tmpCache.close()
 			if err != nil {
@@ -830,14 +764,14 @@ func (s *LocalCAS) exportLocked(opts ExportOptions, writeRef bool) (*ExportRepor
 			}
 		}
 		if IsLazyRef(currentHead) {
-			promoted, perr := s.promoteLazyLocked(currentHead, opts.EncryptKey)
+			promoted, perr := s.promoteLazyLocked(currentHead)
 			if perr != nil {
 				return nil, perr
 			}
 			currentHead = promoted
 		}
 		if IsLazyRef(opts.Parent) {
-			promoted, perr := s.promoteLazyLocked(opts.Parent, opts.EncryptKey)
+			promoted, perr := s.promoteLazyLocked(opts.Parent)
 			if perr != nil {
 				return nil, perr
 			}
@@ -1008,7 +942,7 @@ func (s *LocalCAS) exportLocked(opts ExportOptions, writeRef bool) (*ExportRepor
 			defer zstdEncPool.Put(enc)
 			dec := zstdDecPool.Get().(*zstd.Decoder)
 			defer zstdDecPool.Put(dec)
-			pcache := newPackReaderCache(s.Dir, opts.EncryptKey)
+			pcache := newPackReaderCache(s.Dir)
 			defer pcache.close()
 
 			buf := make([]byte, chunkSize)
@@ -1209,15 +1143,6 @@ func (s *LocalCAS) exportLocked(opts ExportOptions, writeRef bool) (*ExportRepor
 	}
 
 	packBuf := make([]byte, 0, PackTargetBytes)
-	var encBuf []byte
-	var exportGCM cipher.AEAD
-	if len(opts.EncryptKey) == 32 {
-		var gerr error
-		exportGCM, gerr = newPackGCM(opts.EncryptKey)
-		if gerr != nil {
-			return nil, gerr
-		}
-	}
 	type packItem struct {
 		dig Digest
 		loc ChunkLoc
@@ -1233,20 +1158,11 @@ func (s *LocalCAS) exportLocked(opts ExportOptions, writeRef bool) (*ExportRepor
 		packID := hex.EncodeToString(sum[:16])
 		packPath := filepath.Join(s.Dir, "packs", packID+".pack")
 		if _, err := os.Stat(packPath); os.IsNotExist(err) {
-			toWrite := packBuf
-			if exportGCM != nil {
-				var err error
-				encBuf, err = EncryptPackInto(encBuf[:0], packBuf, exportGCM)
-				if err != nil {
-					return err
-				}
-				toWrite = encBuf
-				}
-			if err := atomicWrite(packPath, toWrite); err != nil {
+			if err := atomicWrite(packPath, packBuf); err != nil {
 				return err
 			}
 			packsWritten++
-			bytesWritten += uint64(len(toWrite))
+			bytesWritten += uint64(len(packBuf))
 		}
 		for _, pi := range packItems {
 			pi.loc.PackID = packID
@@ -1361,11 +1277,10 @@ func relPathDepth(rel string) int {
 	return strings.Count(strings.Trim(rel, "/"), "/") + 1
 }
 
-func (s *LocalCAS) Restore(ref, out, prefetchList string) (*RestoreReport, error) {
+func (s *LocalCAS) Restore(ref, out, _ string) (*RestoreReport, error) {
 	return s.RestoreWithOptions(RestoreOptions{
-		Ref:          ref,
-		Out:          out,
-		PrefetchList: prefetchList,
+		Ref: ref,
+		Out: out,
 	})
 }
 
@@ -1379,7 +1294,7 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 		return nil, err
 	}
 	if IsLazyRef(commit) {
-		commit, err = s.PromoteLazy(opts.Ref, opts.EncryptKey)
+		commit, err = s.PromoteLazy(opts.Ref)
 		if err != nil {
 			return nil, err
 		}
@@ -1398,17 +1313,6 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 
 	if err := checkRestoreNames(opts.Out, man.Entries); err != nil {
 		return nil, err
-	}
-	prefetchSet := make(map[string]struct{})
-	if opts.PrefetchList != "" {
-		if data, err := os.ReadFile(opts.PrefetchList); err == nil {
-			for _, line := range strings.Split(string(data), "\n") {
-				line = strings.TrimSpace(line)
-				if line != "" {
-					prefetchSet[line] = struct{}{}
-				}
-			}
-		}
 	}
 
 	type regFile struct {
@@ -1518,13 +1422,6 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 	// Shard by parent directory so each worker owns disjoint directories (zero ext4 i_rwsem contention)
 	dirList := make([][]regFile, 0, len(dirBuckets))
 	for _, files := range dirBuckets {
-		if len(prefetchSet) > 0 {
-			sort.SliceStable(files, func(i, j int) bool {
-				_, pi := prefetchSet[files[i].rel]
-				_, pj := prefetchSet[files[j].rel]
-				return pi && !pj
-			})
-		}
 		dirList = append(dirList, files)
 	}
 	bucketCh := make(chan []regFile, len(dirList))
@@ -1533,7 +1430,6 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 	}
 	close(bucketCh)
 
-	sharedDec := newSharedDecryptedPacks()
 	var wg sync.WaitGroup
 	var firstErr error
 	var errOnce sync.Once
@@ -1544,7 +1440,7 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 			defer wg.Done()
 			dec := zstdDecPool.Get().(*zstd.Decoder)
 			defer zstdDecPool.Put(dec)
-			pcache := newPackReaderCacheShared(s.Dir, opts.EncryptKey, sharedDec)
+			pcache := newPackReaderCache(s.Dir)
 			defer pcache.close()
 			rawBuf := make([]byte, 0, 65536)
 
@@ -1784,7 +1680,7 @@ func (s *LocalCAS) PinWithTTL(ref, pinID string, ttl time.Duration) (*PinRecord,
 		return nil, err
 	}
 	if IsLazyRef(commit) {
-		commit, err = s.promoteLazyLocked(ref, nil)
+		commit, err = s.promoteLazyLocked(ref)
 		if err != nil {
 			return nil, err
 		}
@@ -1861,10 +1757,6 @@ func (s *LocalCAS) Unpin(pinID string) error {
 }
 
 func (s *LocalCAS) Compact(deadThreshold float64) (*CompactReport, error) {
-	return s.CompactWithOptions(deadThreshold, nil)
-}
-
-func (s *LocalCAS) CompactWithOptions(deadThreshold float64, encryptKey []byte) (*CompactReport, error) {
 	t0 := time.Now()
 	lk, err := s.lock()
 	if err != nil {
@@ -1962,7 +1854,7 @@ func (s *LocalCAS) CompactWithOptions(deadThreshold float64, encryptKey []byte) 
 		sz  uint64
 	}
 
-	pcache := newPackReaderCache(s.Dir, encryptKey)
+	pcache := newPackReaderCache(s.Dir)
 	defer pcache.close()
 
 	for pid, totalBytes := range packSizes {
@@ -2001,18 +1893,10 @@ func (s *LocalCAS) CompactWithOptions(deadThreshold float64, encryptKey []byte) 
 	if len(newPackEntries) > 0 {
 		sum := blake3.Sum256(newPackBuf)
 		newPID := hex.EncodeToString(sum[:16])
-		toWrite := newPackBuf
-		if len(encryptKey) == 32 {
-			encBytes, err := EncryptPack(newPackBuf, encryptKey)
-			if err != nil {
-				return nil, err
-			}
-			toWrite = encBytes
-		}
-		if err := atomicWrite(filepath.Join(s.Dir, "packs", newPID+".pack"), toWrite); err != nil {
+		if err := atomicWrite(filepath.Join(s.Dir, "packs", newPID+".pack"), newPackBuf); err != nil {
 			return nil, err
 		}
-		repackedWritten = uint64(len(toWrite))
+		repackedWritten = uint64(len(newPackBuf))
 		for _, re := range newPackEntries {
 			re.loc.PackID = newPID
 			re.loc.Offset = re.off
@@ -2067,54 +1951,4 @@ func (s *LocalCAS) CompactWithOptions(deadThreshold float64, encryptKey []byte) 
 		BytesReclaimed:       bytesReclaimed,
 		ElapsedMS:            float64(elapsed.Nanoseconds()) / 1e6,
 	}, nil
-}
-
-// QueuedExporter executes exports asynchronously over immutable frozen snapshots
-// with bounded backpressure and separate queued vs durable acknowledgements.
-type QueuedExporter struct {
-	store *LocalCAS
-	jobs  chan queuedJob
-	wg    sync.WaitGroup
-}
-
-type queuedJob struct {
-	opts ExportOptions
-	done chan QueuedResult
-}
-
-type QueuedResult struct {
-	Report *ExportReport
-	Err    error
-}
-
-func NewQueuedExporter(store *LocalCAS, maxQueue int) *QueuedExporter {
-	if maxQueue < 1 {
-		maxQueue = 4
-	}
-	q := &QueuedExporter{
-		store: store,
-		jobs:  make(chan queuedJob, maxQueue),
-	}
-	q.wg.Add(1)
-	go func() {
-		defer q.wg.Done()
-		for j := range q.jobs {
-			rep, err := q.store.Export(j.opts)
-			j.done <- QueuedResult{Report: rep, Err: err}
-			close(j.done)
-		}
-	}()
-	return q
-}
-
-func (q *QueuedExporter) Enqueue(opts ExportOptions) (<-chan QueuedResult, float64) {
-	t0 := time.Now()
-	done := make(chan QueuedResult, 1)
-	q.jobs <- queuedJob{opts: opts, done: done}
-	return done, float64(time.Since(t0).Nanoseconds()) / 1e6
-}
-
-func (q *QueuedExporter) Close() {
-	close(q.jobs)
-	q.wg.Wait()
 }

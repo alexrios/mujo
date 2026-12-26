@@ -11,7 +11,7 @@ func TestPackReaderEvictsAndReopens(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, "packs"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	p := newPackReaderCache(root, nil)
+	p := newPackReaderCache(root)
 	defer p.close()
 	p.maxFiles = 1
 	for _, id := range []string{"a", "b"} {

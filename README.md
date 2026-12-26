@@ -6,7 +6,7 @@
 
 ### Overview
 
-`mujo` is a pure-Go (`CGO_ENABLED=0`) CLI and library that decouples **ephemeral workspace execution** from **immutable portable checkpoints**. It runs parallel coding agents natively on macOS (APFS) and Linux (OverlayFS) and exports only retained generations into a content-addressed, packed, deduplicated, optionally encrypted CAS backed by local disk or S3 + PostgreSQL.
+`mujo` is a pure-Go (`CGO_ENABLED=0`) CLI and library that decouples **ephemeral workspace execution** from **immutable local checkpoints**. It runs parallel coding agents natively on macOS (APFS) and Linux (OverlayFS) and exports only retained generations into a content-addressed, packed, deduplicated CAS backed by local disk.
 
 ### Context
 
@@ -15,7 +15,7 @@ Parallel coding agents fork a prepared workspace, run compilers and test suites,
 Coupling a FUSE filesystem and database into the execution hot path taxes every `stat`, `open`, and build step, including the ~90% of runs that are immediately discarded. `mujo` separates the two concerns:
 
 - **Execution**: the CLI mounts `fuse-overlayfs` on Linux or clones files on APFS, optionally adding a dependency tree (`--deps`). Discarding a failed attempt removes the workspace with zero CAS or database I/O.
-- **Persistence**: freezes the Linux `upperdir` or changed APFS paths into an immutable generation (using APFS clones on macOS or `FICLONE` with a parallel copy fallback on Linux), chunks changes with Gear-hash FastCDC + BLAKE3, applies bounded XOR deltas (max depth 4) + Zstd + optional AES-256-GCM, and writes 4 MiB packfiles with atomic branch-head CAS updates.
+- **Persistence**: freezes the Linux `upperdir` or changed APFS paths into an immutable generation (using APFS clones on macOS or `FICLONE` with a parallel copy fallback on Linux), chunks changes with Gear-hash FastCDC + BLAKE3, applies bounded XOR deltas (max depth 4) + Zstd, and writes 4 MiB packfiles with atomic branch-head updates.
 
 ![mujo Decoupled Architecture](docs/diagrams/mujo-architecture.png)
 
@@ -74,10 +74,6 @@ Local parallel experiments:
 
 > Test two or three competing ways to speed up our slowest endpoint in parallel and keep only the fastest one that passes all tests.
 
-Cross-machine execution (when `S3_URL` and `PG_DSN` are configured alongside a remote runner such as SSH, Tailscale, or cloud workers):
-
-> Run the fast refactor on `local`, then dispatch the heavy benchmark and integration suite to our `build-server` (or parallel `remote-cloud` workers) and bring back only the verified result without making WIP commits to git.
-
 #### Automatic Isolation Hooks
 
 Use the bundled lifecycle hooks in [hooks/](hooks/README.md) when you want every session or subagent to get an isolated throwaway workspace automatically (zero tokens, zero prompt, guaranteed cleanup on exit):
@@ -98,7 +94,7 @@ mujo fork --store ./store --branch agent1 --ws ./ws1 --from main --deps ./shared
 mujo exec --ws ./ws1 -- sh -c "go test ./..."
 
 # If the attempt passed: commit the frozen generation, merge, restore, and verify
-mujo commit  --store ./store --branch agent1 --ws ./ws1 --queued --deltas
+mujo commit  --store ./store --branch agent1 --ws ./ws1 --deltas
 mujo merge   --store ./store --branch main --from agent1 --policy fail
 mujo restore --store ./store --ref main --out ./restored
 mujo verify  --a ./ws1/merged --b ./restored
@@ -132,43 +128,15 @@ The command returns a `lazy:<id>` reference. CLI and stdio forks read the local 
 
 `compact` can remove the snapshot directory after promotion once all workspaces using it are gone. The raw ID still resolves to the original packed data. This retains those chunks even after branches advance. See [lifecycle, measurements and limitations](docs/lazy-init.md).
 
-#### Shared Distributed Sync (S3 + PostgreSQL)
-
-Use shared mode when agents run across ephemeral cloud workers or separate hosts:
-
-- **Cross-host handoff**: publish a checkpoint, discard the original machine, and restore the exact tree on a fresh worker without creating WIP git commits.
-- **Incremental pack sync**: upload only new 4 MiB packfiles instead of a monolithic database, using local `--pack-cache` and `--file-cache` on warm hosts to skip redundant downloads and disk writes.
-- **Fleet safety**: coordinate concurrent publishers via PostgreSQL atomic branch-head CAS (`UpdateBranchHeadCAS`) and protect active remote readers from compaction with TTL `reader_pins`.
-
-```bash
-export PG_DSN="postgres://user:pass@127.0.0.1:5432/mujo"
-export S3_URL="http://127.0.0.1:9000"
-
-mujo s3-push --store ./store --branch main --endpoint "$S3_URL" \
-  --bucket mujo-packs --pack-cache ./pcache --upload-workers 4 --pg-dsn "$PG_DSN"
-
-mujo s3-pull --store ./store --branch main --endpoint "$S3_URL" \
-  --bucket mujo-packs --pack-cache ./pcache --out ./restored \
-  --file-cache ./fcache --readonly-base --pg-dsn "$PG_DSN"
-```
-
-#### Operations: Pin Leases, Compaction, Encryption & Telemetry
+#### Operations: Pin Leases & Compaction
 
 ```bash
 # Lease-based reader pins (expired leases are auto-purged by compact)
-mujo pin       --store ./store --ref main --id reader1 --ttl 10m --pg-dsn "$PG_DSN"
-mujo renew-pin --store ./store --id reader1 --ttl 10m --pg-dsn "$PG_DSN"
-mujo compact   --store ./store --dead-threshold 0.5 --pg-dsn "$PG_DSN"
-mujo unpin     --store ./store --id reader1 --pg-dsn "$PG_DSN"
-
-# Optional AES-256-GCM pack encryption + OpenTelemetry OTLP/HTTP metrics (to otelcol)
-export MUJO_ENCRYPT_KEY="<64-hex-chars>"
-export OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:4318"
-mujo export  --store ./store --branch main --base ./repo
-mujo restore --store ./store --ref main --out ./restored
+mujo pin       --store ./store --ref main --id reader1 --ttl 10m
+mujo renew-pin --store ./store --id reader1 --ttl 10m
+mujo compact   --store ./store --dead-threshold 0.5
+mujo unpin     --store ./store --id reader1
 ```
-
-When `OTEL_EXPORTER_OTLP_ENDPOINT` is unset, `mujo` uses the OpenTelemetry no-op meter provider with zero runtime overhead.
 
 ### Persistent sessions
 
@@ -242,8 +210,8 @@ mise run clean      # rm -rf bin/
 
 1. **Pure Go static builds**: keep `CGO_ENABLED=0` for `mise run build` and `mise run test`.
 2. **Strict POSIX fidelity**: preserve bytes, modes, symlinks, hardlink groups, whiteouts, opaque dirs, sparse files (`SEEK_DATA`/`SEEK_HOLE`), and `user.*` xattrs by default (`--no-xattrs` is opt-in).
-3. **Binary framing compatibility**: preserve `MJCM\x01` (manifests), `MJCI\x01` (indexes), and `MJCE\x01` (AES-256-GCM packs), plus transparent fallback for legacy JSON manifests.
-4. **Concurrency & crash safety**: keep `mise run test-race` at zero data races, all head/index writes atomic (`fsync` + `rename` under `flock` or PG CAS), and active TTL pins immune to compaction.
+3. **Binary framing compatibility**: preserve `MJCM\x01` (manifests) and `MJCI\x01` (indexes).
+4. **Concurrency & crash safety**: keep `mise run test-race` at zero data races, all head/index writes atomic (`fsync` + `rename` under `flock`), and active TTL pins immune to compaction.
 
 #### Documentation Index
 

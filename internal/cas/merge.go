@@ -124,7 +124,7 @@ func (s *LocalCAS) Merge(targetBranch, fromRef, policy string) (*MergeReport, er
 		return nil, fmt.Errorf("resolve target branch %q: %w", targetBranch, err)
 	}
 	if IsLazyRef(oursCommit) {
-		oursCommit, err = s.promoteLazyLocked(targetBranch, nil)
+		oursCommit, err = s.promoteLazyLocked(targetBranch)
 		if err != nil {
 			return nil, fmt.Errorf("promote target branch %q: %w", targetBranch, err)
 		}
@@ -134,7 +134,7 @@ func (s *LocalCAS) Merge(targetBranch, fromRef, policy string) (*MergeReport, er
 		return nil, fmt.Errorf("resolve from ref %q: %w", fromRef, err)
 	}
 	if IsLazyRef(theirsCommit) {
-		theirsCommit, err = s.promoteLazyLocked(fromRef, nil)
+		theirsCommit, err = s.promoteLazyLocked(fromRef)
 		if err != nil {
 			return nil, fmt.Errorf("promote from ref %q: %w", fromRef, err)
 		}

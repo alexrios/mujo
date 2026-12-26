@@ -31,7 +31,7 @@ WS="$ROOT/ws/$CID"
 
 if [ -d "$WS" ]; then
   if [ "${MUJO_AUTO_COMMIT:-0}" = "1" ]; then
-    "$MUJO_BIN" commit --ws "$WS" --queued --deltas >/dev/null 2>&1 || true
+    "$MUJO_BIN" commit --ws "$WS" --deltas >/dev/null 2>&1 || true
   fi
   "$MUJO_BIN" discard --ws "$WS" >/dev/null 2>&1 || true
 fi

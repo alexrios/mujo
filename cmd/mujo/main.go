@@ -26,12 +26,11 @@ Core CAS subcommands:
   export    --store <dir> --branch <name> [--base <dir>] [--upper <frozen_dir>] [--parent <hash>]
             [--chunk-kb 64] [--chunker fastcdc|fixed] [--compress zstd|none] [--deltas]
             [--max-delta-chain 4] [--file-cache <dir>] [--file-cache-keep-mode] [--no-xattrs]
-            [--encrypt-key-hex <64-hex>] [--exclude-file <path>]
-  restore   --store <dir> --ref <branch_or_commit> --out <dir> [--prefetch-list <file>]
+            [--exclude-file <path>]
+  restore   --store <dir> --ref <branch_or_commit> --out <dir>
             [--file-cache <dir>] [--file-cache-keep-mode] [--readonly-base] [--no-xattrs]
-            [--encrypt-key-hex <64-hex>]
   merge     --store <dir> --branch <target> --from <other> [--policy fail|ours|theirs]
-  compact   --store <dir> [--dead-threshold 0.5] [--encrypt-key-hex <64-hex>]
+  compact   --store <dir> [--dead-threshold 0.5]
   pin       --store <dir> --ref <branch_or_commit> --id <pin_id> [--ttl 10m]
   renew-pin --store <dir> --id <pin_id> [--ttl 10m]
   unpin     --store <dir> --id <pin_id>
@@ -41,7 +40,7 @@ Workspace lifecycle subcommands:
   init      --store <dir> --src <dir> [--branch main] [--lazy]
   fork      --store <dir> --branch <name> --ws <dir> [--from main] [--deps <dir>] [--overlay <dir> ...]
   exec      --ws <dir> -- <cmd...>
-  commit    --store <dir> --branch <name> --ws <dir> [--exclude-file <path>] [--inline|--queued] [--deltas]
+  commit    --store <dir> --branch <name> --ws <dir> [--exclude-file <path>] [--deltas]
   discard   --ws <dir>
   branches  --store <dir>
   verify    --a <dir> --b <dir>
@@ -238,16 +237,14 @@ func main() {
 		fileCache := fs.String("file-cache", "", "optional local immutable file CAS cache dir")
 		fileCacheKeepMode := fs.Bool("file-cache-keep-mode", false, "preserve file mode in --file-cache instead of 0444")
 		noXattrs := fs.Bool("no-xattrs", false, "skip user.* xattr capture for pure source repos")
-		encKeyHex := fs.String("encrypt-key-hex", "", "optional 64-hex AES-256-GCM key (or MUJO_ENCRYPT_KEY)")
 		excludeFile := fs.String("exclude-file", "", "optional newline-delimited POSIX relative paths to exclude")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *branch == "" {
 			usage()
 		}
-		encKey, err := cas.ParseEncryptKeyHex(*encKeyHex)
-		die(err)
 		var excludePaths map[string]struct{}
 		if *excludeFile != "" {
+			var err error
 			excludePaths, err = overlay.LoadIgnoreFile(*excludeFile)
 			die(err)
 		}
@@ -265,7 +262,6 @@ func main() {
 			FileCache:         *fileCache,
 			FileCacheKeepMode: *fileCacheKeepMode,
 			NoXattrs:          *noXattrs,
-			EncryptKey:        encKey,
 			ExcludePaths:      excludePaths,
 		})
 		die(err)
@@ -276,27 +272,21 @@ func main() {
 		storeDir := fs.String("store", "", "store directory")
 		ref := fs.String("ref", "", "branch or commit hash")
 		out := fs.String("out", "", "output directory")
-		prefetch := fs.String("prefetch-list", "", "optional prefetch path list")
 		fileCache := fs.String("file-cache", "", "optional local immutable file CAS cache dir")
 		fileCacheKeepMode := fs.Bool("file-cache-keep-mode", false, "preserve file mode in --file-cache instead of 0444")
 		readonlyBase := fs.Bool("readonly-base", false, "use O(1) hardlink from --file-cache for immutable OverlayFS lowerdirs")
 		noXattrs := fs.Bool("no-xattrs", false, "skip user.* xattr restore")
-		encKeyHex := fs.String("encrypt-key-hex", "", "optional 64-hex AES-256-GCM key (or MUJO_ENCRYPT_KEY)")
 		_ = fs.Parse(args)
 		if *storeDir == "" || *ref == "" || *out == "" {
 			usage()
 		}
-		encKey, err := cas.ParseEncryptKeyHex(*encKeyHex)
-		die(err)
 		rep, err := cas.NewLocalCAS(*storeDir).RestoreWithOptions(cas.RestoreOptions{
 			Ref:               *ref,
 			Out:               *out,
-			PrefetchList:      *prefetch,
 			FileCache:         *fileCache,
 			FileCacheKeepMode: *fileCacheKeepMode,
 			ReadonlyBase:      *readonlyBase,
 			NoXattrs:          *noXattrs,
-			EncryptKey:        encKey,
 		})
 		die(err)
 		emitJSON(rep)
@@ -322,14 +312,11 @@ func main() {
 		fs := flag.NewFlagSet("compact", flag.ExitOnError)
 		storeDir := fs.String("store", "", "store directory")
 		threshold := fs.Float64("dead-threshold", 0.5, "dead byte ratio threshold")
-		encKeyHex := fs.String("encrypt-key-hex", "", "optional 64-hex AES-256-GCM key")
 		_ = fs.Parse(args)
 		if *storeDir == "" {
 			usage()
 		}
-		encKey, err := cas.ParseEncryptKeyHex(*encKeyHex)
-		die(err)
-		rep, err := cas.NewLocalCAS(*storeDir).CompactWithOptions(*threshold, encKey)
+		rep, err := cas.NewLocalCAS(*storeDir).Compact(*threshold)
 		die(err)
 		emitJSON(rep)
 
@@ -453,8 +440,6 @@ func main() {
 		branch := fs.String("branch", "", "branch name")
 		wsDir := fs.String("ws", "", "workspace directory")
 		excludeFile := fs.String("exclude-file", "", "optional newline-delimited POSIX relative paths to exclude")
-		inline := fs.Bool("inline", true, "synchronous inline commit")
-		queued := fs.Bool("queued", false, "queued async commit over frozen generation")
 		deltas := fs.Bool("deltas", false, "enable bounded XOR delta encoding")
 		_ = fs.Parse(args)
 		if *wsDir == "" {
@@ -478,39 +463,18 @@ func main() {
 			cleanupFrozen()
 			die(err)
 		}
-		encKey, err := cas.ParseEncryptKeyHex("")
-		if err != nil {
-			cleanupFrozen()
-			die(err)
-		}
 		// Pass only explicit --exclude-file to Upper Export so an overlay that
 		// shadows an existing L1 file never deletes the inherited L1 entry.
-		opts := cas.ExportOptions{
+		rep, err := cas.NewLocalCAS(*storeDir).Export(cas.ExportOptions{
 			Store: *storeDir, Branch: *branch, Upper: frozen, Parent: meta.Parent,
 			ExcludePaths: explicitExcludes,
 			ChunkKB:      64, Compress: "zstd", Deltas: *deltas, MaxDeltaChain: 4,
-			EncryptKey: encKey,
-		}
-		st := cas.NewLocalCAS(*storeDir)
-		if *queued {
-			q := cas.NewQueuedExporter(st, 4)
-			ch, enqMS := q.Enqueue(opts)
-			res := <-ch
-			q.Close()
-			cleanupFrozen()
-			die(res.Err)
-			emitJSON(map[string]any{
-				"mode": "queued", "freeze_ms": frep.ElapsedMS, "enqueue_ms": enqMS, "export": res.Report,
-			})
-		} else {
-			_ = inline
-			rep, err := st.Export(opts)
-			cleanupFrozen()
-			die(err)
-			emitJSON(map[string]any{
-				"mode": "inline", "freeze_ms": frep.ElapsedMS, "export": rep,
-			})
-		}
+		})
+		cleanupFrozen()
+		die(err)
+		emitJSON(map[string]any{
+			"freeze_ms": frep.ElapsedMS, "export": rep,
+		})
 
 	case "discard":
 		fs := flag.NewFlagSet("discard", flag.ExitOnError)

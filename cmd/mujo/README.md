@@ -24,17 +24,17 @@ Close stdin to finish the session. EOF drains local worker notifications and wai
 ## Interface
 - Entrypoint `[main.go:main]` dispatches the following subcommands:
   - `freeze` (`--upper`, `--out`) -> `[internal/overlay:Freeze]`
-  - `export` (`--store`, `--branch`, `--base`, `--upper`, `--parent`, `--chunk-kb`, `--chunker`, `--compress`, `--deltas`, `--max-delta-chain`, `--file-cache`, `--file-cache-keep-mode`, `--no-xattrs`, `--encrypt-key-hex`, `--exclude-file`) -> `[internal/cas:LocalCAS.Export]`
-  - `restore` (`--store`, `--ref`, `--out`, `--prefetch-list`, `--file-cache`, `--file-cache-keep-mode`, `--readonly-base`, `--no-xattrs`, `--encrypt-key-hex`) -> `[internal/cas:LocalCAS.RestoreWithOptions]`
+  - `export` (`--store`, `--branch`, `--base`, `--upper`, `--parent`, `--chunk-kb`, `--chunker`, `--compress`, `--deltas`, `--max-delta-chain`, `--file-cache`, `--file-cache-keep-mode`, `--no-xattrs`, `--exclude-file`) -> `[internal/cas:LocalCAS.Export]`
+  - `restore` (`--store`, `--ref`, `--out`, `--file-cache`, `--file-cache-keep-mode`, `--readonly-base`, `--no-xattrs`) -> `[internal/cas:LocalCAS.RestoreWithOptions]`
   - `merge` (`--store`, `--branch`, `--from`, `--policy`) -> `[internal/cas:LocalCAS.Merge]`
-  - `compact` (`--store`, `--dead-threshold`, `--encrypt-key-hex`) -> `[internal/cas:LocalCAS.CompactWithOptions]`
+  - `compact` (`--store`, `--dead-threshold`) -> `[internal/cas:LocalCAS.Compact]`
   - `pin` (`--store`, `--ref`, `--id`, `--ttl`) -> `[internal/cas:LocalCAS.PinWithTTL]`
   - `renew-pin` (`--store`, `--id`, `--ttl`) -> `[internal/cas:LocalCAS.RenewPin]`
   - `unpin` (`--store`, `--id`) -> `[internal/cas:LocalCAS.Unpin]`
   - `init` (`--store`, `--src`, `--branch`, `--lazy`) -> `LocalCAS.Export` by default or `LocalCAS.InitLazy` for a local CoW snapshot.
   - `fork` (`--store`, `--branch`, `--ws`, `--from`, `--deps`, repeatable `--overlay`) -> uses a lazy snapshot directly or restores a packed base into `<store>/bases/<commit>`, mounts `[internal/overlay:FuseOverlay]` on Linux or claims a single-use prepared tree on APFS with a synchronous clone on miss, writes `<ws>/ws.json` (`[main.go:wsMeta]`)
   - `exec` (`--ws`, `-- <cmd...>`) -> runs the command in `meta.MergedDir` with inherited stdin, stdout and stderr. Returns the child exit code or `128 + signal` for signal termination.
-  - `commit` (`--store`, `--branch`, `--ws`, `--inline`, `--queued`, `--deltas`, `--exclude-file`) -> freezes the Linux upper layer or changed macOS paths and exports via `LocalCAS.Export` or `QueuedExporter`
+  - `commit` (`--store`, `--branch`, `--ws`, `--deltas`, `--exclude-file`) -> freezes the Linux upper layer or changed macOS paths and exports via `LocalCAS.Export`
   - `discard` (`--ws`) -> unmounts and removes the workspace on Linux. On Darwin, retires it by rename and queues deletion when capacity allows
   - `branches` (`--store`) -> `[internal/cas:LocalCAS.Branches]`
   - `verify` (`--a`, `--b`) -> `[internal/manifest:VerifyTrees]`
@@ -43,7 +43,6 @@ Close stdin to finish the session. EOF drains local worker notifications and wai
 ## Invariants
 - Exit codes are fixed: `0` on success, `1` on runtime error, unresolved merge conflict (`merge --policy fail`), or tree mismatch (`verify`), and `2` on invalid CLI arguments or `-h`/`--help` (`[main.go:usage]`).
 - Every subcommand except `exec` prints a single JSON object to `stdout` on success; errors are written to `stderr` prefixed with `error: `.
-- `--encrypt-key-hex` falls back to the `MUJO_ENCRYPT_KEY` environment variable via `[internal/cas:ParseEncryptKeyHex]`.
 - `fork` publishes successfully restored bases by rename under `<store>/bases/<commit>` and records workspace mount paths in `<ws>/ws.json` (`[main.go:wsMeta]`).
 
 ## Side Effects

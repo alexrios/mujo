@@ -3,7 +3,6 @@ package cas
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"io"
 	"sort"
@@ -165,17 +164,10 @@ func EncodeManifestMJCM(m *CommitManifest) ([]byte, error) {
 	return out, nil
 }
 
-// DecodeManifest transparently decodes MJCM v1 binary manifests or legacy JSON manifests.
+// DecodeManifest decodes MJCM v1 binary manifests.
 func DecodeManifest(data []byte) (*CommitManifest, error) {
 	if !bytes.HasPrefix(data, mjcmMagic) {
-		var m CommitManifest
-		if err := json.Unmarshal(data, &m); err != nil {
-			return nil, err
-		}
-		if m.Entries == nil {
-			m.Entries = make(map[string]ManifestEntry)
-		}
-		return &m, nil
+		return nil, fmt.Errorf("invalid manifest magic (expected MJCM\\x01)")
 	}
 
 	dec := zstdDecPool.Get().(*zstd.Decoder)
@@ -350,17 +342,10 @@ func EncodeIndexMJCI(idx *StoreIndex) ([]byte, error) {
 	return out, nil
 }
 
-// DecodeIndex transparently decodes MJCI v1 binary index or legacy JSON index.
+// DecodeIndex decodes MJCI v1 binary indexes.
 func DecodeIndex(data []byte) (*StoreIndex, error) {
 	if !bytes.HasPrefix(data, mjciMagic) {
-		var idx StoreIndex
-		if err := json.Unmarshal(data, &idx); err != nil {
-			return nil, err
-		}
-		if idx.Chunks == nil {
-			idx.Chunks = make(map[Digest]ChunkLoc)
-		}
-		return &idx, nil
+		return nil, fmt.Errorf("invalid index magic (expected MJCI\\x01)")
 	}
 	dec := zstdDecPool.Get().(*zstd.Decoder)
 	raw, err := dec.DecodeAll(data[len(mjciMagic):], nil)

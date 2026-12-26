@@ -76,7 +76,7 @@ func TestCLILifecycle(t *testing.T) {
 	run("init", "--store", store, "--src", src, "--branch", "main")
 	run("fork", "--store", store, "--branch", "agent1", "--ws", ws, "--from", "main")
 	run("exec", "--ws", ws, "--", "sh", "-c", "echo v2 > hello.txt && echo added > new.txt")
-	run("commit", "--store", store, "--branch", "agent1", "--ws", ws, "--queued")
+	run("commit", "--store", store, "--branch", "agent1", "--ws", ws)
 	run("restore", "--store", store, "--ref", "agent1", "--out", restored)
 
 	brOut := run("branches", "--store", store)

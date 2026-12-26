@@ -283,16 +283,16 @@ func markerActive(path, parent string) bool {
 // PromoteLazy promotes a lazy ref or branch into a real packed CAS commit under
 // store.lock, updating all refs pointing to that lazy snapshot. Safe to call
 // repeatedly (idempotent via <store>/lazy/<id>.promoted).
-func (s *LocalCAS) PromoteLazy(ref string, encryptKey []byte) (string, error) {
+func (s *LocalCAS) PromoteLazy(ref string) (string, error) {
 	lk, err := s.lock()
 	if err != nil {
 		return "", err
 	}
 	defer unlock(lk)
-	return s.promoteLazyLocked(ref, encryptKey)
+	return s.promoteLazyLocked(ref)
 }
 
-func (s *LocalCAS) promoteLazyLocked(ref string, encryptKey []byte) (string, error) {
+func (s *LocalCAS) promoteLazyLocked(ref string) (string, error) {
 	if err := s.ensureDirs(); err != nil {
 		return "", err
 	}
@@ -313,14 +313,6 @@ func (s *LocalCAS) promoteLazyLocked(ref string, encryptKey []byte) (string, err
 		return commit, nil
 	}
 
-	if len(encryptKey) == 0 {
-		var kerr error
-		encryptKey, kerr = ParseEncryptKeyHex("")
-		if kerr != nil {
-			return "", kerr
-		}
-	}
-
 	lazyDir := s.LazyDir(id)
 	fi, err := os.Stat(lazyDir)
 	if err != nil || !fi.IsDir() {
@@ -328,11 +320,10 @@ func (s *LocalCAS) promoteLazyLocked(ref string, encryptKey []byte) (string, err
 	}
 
 	rep, err := s.exportLocked(ExportOptions{
-		Store:      s.Dir,
-		Base:       lazyDir,
-		ChunkKB:    64,
-		Compress:   "zstd",
-		EncryptKey: encryptKey,
+		Store:    s.Dir,
+		Base:     lazyDir,
+		ChunkKB:  64,
+		Compress: "zstd",
 	}, false)
 	if err != nil {
 		return "", fmt.Errorf("promote lazy snapshot %s: %w", resolved, err)
