@@ -94,6 +94,7 @@ func (s *stringSliceFlag) Set(v string) error {
 }
 
 type wsMeta struct {
+	Backend    string   `json:"backend,omitempty"`
 	IgnoreFile string   `json:"ignore_file,omitempty"`
 	Store      string   `json:"store"`
 	Branch     string   `json:"branch"`
@@ -203,6 +204,10 @@ func main() {
 		die(maintain(os.Args[2]))
 		return
 	}
+	if os.Args[1] == "_probe-userns" && len(os.Args) == 2 {
+		die(probeUserNS())
+		return
+	}
 	rootCtx := context.Background()
 	shutdownMetrics, err := metrics.Init(rootCtx)
 	die(err)
@@ -217,10 +222,16 @@ func main() {
 
 	switch cmd {
 	case "serve":
-		if len(args) != 1 || args[0] != "--stdio" {
+		fs := flag.NewFlagSet("serve", flag.ExitOnError)
+		stdio := fs.Bool("stdio", false, "serve JSONL requests over stdin/stdout")
+		backend := fs.String("backend", "fuse", "workspace backend on Linux: fuse|kernel|auto")
+		tmpfs := fs.String("tmpfs", "", "optional tmpfs size (e.g. 8G) for --ws-root inside kernel userns")
+		wsRoot := fs.String("ws-root", "", "directory to mount private tmpfs on when --tmpfs is set")
+		_ = fs.Parse(args)
+		if !*stdio || fs.NArg() != 0 {
 			usage()
 		}
-		die(serve(os.Stdin, os.Stdout))
+		die(runServe(serveConfig{Backend: *backend, Tmpfs: *tmpfs, WSRoot: *wsRoot}))
 	case "freeze":
 		fs := flag.NewFlagSet("freeze", flag.ExitOnError)
 		upper := fs.String("upper", "", "upperdir path")

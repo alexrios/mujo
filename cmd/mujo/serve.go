@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sync"
+	"syscall"
 
 	"mujo/internal/cas"
 	"mujo/internal/overlay"
@@ -19,7 +21,17 @@ import (
 // A nil wakeFunc keeps the standalone CLI's detached maintenance process.
 type wakeFunc func(store string)
 
+type serveConfig struct {
+	Backend string
+	Tmpfs   string
+	WSRoot  string
+}
+
 func forkWorkspace(store, branch, ws, from, deps string, layers []string, wake wakeFunc) (map[string]any, error) {
+	return forkWorkspaceWithBackend(store, branch, ws, from, deps, layers, "", wake)
+}
+
+func forkWorkspaceWithBackend(store, branch, ws, from, deps string, layers []string, backend string, wake wakeFunc) (map[string]any, error) {
 	if err := cas.ValidateBranch(branch); err != nil {
 		return nil, err
 	}
@@ -85,9 +97,12 @@ func forkWorkspace(store, branch, ws, from, deps string, layers []string, wake w
 	if deps != "" {
 		lowers = append(lowers, deps)
 	}
-	meta := wsMeta{Store: store, Branch: branch, Parent: commit, LowerDirs: lowers,
+	meta := wsMeta{Backend: backend, Store: store, Branch: branch, Parent: commit, LowerDirs: lowers,
 		UpperDir: filepath.Join(ws, "upper"), WorkDir: filepath.Join(ws, "work"), MergedDir: filepath.Join(ws, "merged")}
 	result := map[string]any{"workspace": requestedWS, "merged": filepath.Join(requestedWS, "merged"), "branch": branch, "parent": commit}
+	if backend != "" && backend != "fuse" {
+		result["backend"] = backend
+	}
 	paths, err := meta.acquireLayers(result, wake, layers)
 	if err != nil {
 		return nil, err
@@ -127,9 +142,14 @@ type request struct {
 	WS       string          `json:"ws"`
 	From     string          `json:"from"`
 	Deps     string          `json:"deps"`
+	Cmd      []string        `json:"cmd,omitempty"`
 }
 
 func (r request) run(wake wakeFunc) (map[string]any, error) {
+	return r.runWithBackend("", wake)
+}
+
+func (r request) runWithBackend(backend string, wake wakeFunc) (map[string]any, error) {
 	if r.WS == "" {
 		return nil, errors.New("ws is required")
 	}
@@ -149,9 +169,42 @@ func (r request) run(wake wakeFunc) (map[string]any, error) {
 		} else if !os.IsNotExist(err) {
 			return nil, err
 		}
-		return forkWorkspace(r.Store, r.Branch, r.WS, r.From, r.Deps, r.Overlays, wake)
-	case "discard":
+		return forkWorkspaceWithBackend(r.Store, r.Branch, r.WS, r.From, r.Deps, r.Overlays, backend, wake)
+	case "exec":
 		if r.Store != "" || r.Branch != "" || r.From != "" || r.Deps != "" || len(r.Overlays) > 0 {
+			return nil, errors.New("exec accepts only ws, cmd, and id")
+		}
+		if len(r.Cmd) == 0 {
+			return nil, errors.New("cmd is required")
+		}
+		meta, err := readWorkspace(r.WS)
+		if err != nil {
+			return nil, err
+		}
+		c := exec.Command(r.Cmd[0], r.Cmd[1:]...)
+		c.Dir = meta.MergedDir
+		var stdout, stderr bytes.Buffer
+		c.Stdout = &stdout
+		c.Stderr = &stderr
+		exitCode := 0
+		if err := c.Run(); err != nil {
+			if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+				if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+					exitCode = 128 + int(ws.Signal())
+				} else {
+					exitCode = exitErr.ExitCode()
+				}
+			} else {
+				return nil, err
+			}
+		}
+		return map[string]any{
+			"exit_code": exitCode,
+			"stdout":    stdout.String(),
+			"stderr":    stderr.String(),
+		}, nil
+	case "discard":
+		if r.Store != "" || r.Branch != "" || r.From != "" || r.Deps != "" || len(r.Overlays) > 0 || len(r.Cmd) > 0 {
 			return nil, errors.New("discard accepts only ws and id")
 		}
 		result := map[string]any{"discarded": r.WS}
@@ -185,6 +238,10 @@ func workers() (wakeFunc, func()) {
 }
 
 func serve(in io.Reader, out io.Writer) error {
+	return serveWithConfig(in, out, serveConfig{})
+}
+
+func serveWithConfig(in io.Reader, out io.Writer, cfg serveConfig) error {
 	wake, stop := workers()
 	defer stop()
 	enc := json.NewEncoder(out)
@@ -215,7 +272,7 @@ func serve(in io.Reader, out io.Writer) error {
 				err = errors.New("expected one JSON object")
 			}
 			if err == nil {
-				reply, err = req.run(wake)
+				reply, err = req.runWithBackend(cfg.Backend, wake)
 			}
 		}
 		if err != nil {

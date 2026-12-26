@@ -80,6 +80,15 @@ func (l *links) clone(src, dst string, info fs.FileInfo) error {
 	}
 }
 
+func probeUserNS() error { return fmt.Errorf("kernel userns requires Linux") }
+
+func runServe(cfg serveConfig) error {
+	if cfg.Backend == "kernel" || cfg.Tmpfs != "" {
+		return fmt.Errorf("--backend kernel and --tmpfs require Linux")
+	}
+	return serveWithConfig(os.Stdin, os.Stdout, serveConfig{})
+}
+
 func (m wsMeta) baseline() string { return filepath.Join(m.WorkDir, "baseline.gob") }
 
 func (m wsMeta) fork() (err error) {
