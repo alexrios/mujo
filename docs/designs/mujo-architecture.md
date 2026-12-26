@@ -59,7 +59,7 @@ Systems that place a FUSE daemon and database directly on the filesystem hot pat
 flowchart TD
     CLI["cmd/mujo (16 CLI Subcommands, serve --stdio)"]
     OV["internal/overlay (FuseOverlay, KernelOverlay, Freeze, CloneTree, Ignore)"]
-    REF["internal/reflink (APFS clonefile / Linux FICLONE)"]
+    REF["internal/reflink (Open-fd Linux FICLONE / macOS ENOTSUP)"]
     CAS["internal/cas (LocalCAS, FastCDC, MJCM/MJCI, XOR Deltas, Merge, Lazy, Compact)"]
     MAN["internal/manifest (Deterministic SHA-256 Tree Verification)"]
 

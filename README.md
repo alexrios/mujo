@@ -165,15 +165,19 @@ After a fork, a worker prepares one unused clone per store. A subsequent fork of
 
 ### Package Layout
 
-![mujo Package and Component Architecture](docs/diagrams/mujo-components.png)
+`cmd/mujo` dispatches CLI subcommands, `serve --stdio` sessions, and macOS `.apfs/` pool lifecycle across four private `internal/` packages without coupling workspace execution to `LocalCAS`:
+
+![mujo package dependency and host substrate diagram showing skills, hooks, and plugins invoking cmd/mujo, which imports internal/overlay, internal/cas, and internal/manifest while delegating macOS APFS pool management, Linux overlay mounts, FICLONE reflinks, and atomic LocalCAS disk writes.](docs/diagrams/mujo-components.png)
+
+*Package imports and host/store boundaries ([editable Excalidraw](docs/diagrams/mujo-components.excalidraw) · [SVG](docs/diagrams/mujo-components.svg)).*
 
 ```text
 mujo/
-├── cmd/mujo/            # CLI (16 subcommands), serve --stdio, platform adapters & tests
+├── cmd/mujo/            # CLI (16 subcommands), serve --stdio, .apfs/ pool & platform adapters
 ├── internal/
 │   ├── cas/             # LocalCAS, FastCDC, MJCM/MJCI codecs, XOR deltas, 3-way merge, lazy, pins, GC
 │   ├── overlay/         # FuseOverlay, KernelOverlay, Freeze, CloneTree, ignore/exclude rules
-│   ├── reflink/         # Cross-platform single-file CoW clone helpers (APFS / FICLONE)
+│   ├── reflink/         # Open-fd single-file CoW clone helper (Linux FICLONE; macOS ENOTSUP stub)
 │   └── manifest/        # Deterministic SHA-256 tree manifest hashing & verification
 ├── hooks/               # SessionStart/Stop, SubagentStart/Stop & PreToolUse hooks
 ├── plugins/antigravity/ # Antigravity plugin manifest (plugin.json + hooks.json)
