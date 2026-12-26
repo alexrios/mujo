@@ -54,54 +54,8 @@ func (k *KernelOverlay) Unmount() error {
 	return nil
 }
 
-// ValidateTmpfsSize checks that size is a safe mount(2) tmpfs size literal
-// (digits with an optional k/K/m/M/g/G/% suffix).
-func ValidateTmpfsSize(size string) error {
-	if size == "" {
-		return fmt.Errorf("empty tmpfs size")
-	}
-	body := size
-	last := size[len(size)-1]
-	if last == 'k' || last == 'K' || last == 'm' || last == 'M' || last == 'g' || last == 'G' || last == '%' {
-		body = size[:len(size)-1]
-	}
-	if body == "" {
-		return fmt.Errorf("invalid tmpfs size %q", size)
-	}
-	for i := range len(body) {
-		if body[i] < '0' || body[i] > '9' {
-			return fmt.Errorf("invalid tmpfs size %q", size)
-		}
-	}
-	return nil
-}
-
-// MountTmpfs mounts a size-bounded private tmpfs at dir inside the current
-// mount namespace.
-func MountTmpfs(dir, size string) error {
-	if err := ValidateTmpfsSize(size); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	opts := fmt.Sprintf("size=%s,mode=0700", size)
-	if err := unix.Mount("tmpfs", dir, "tmpfs", unix.MS_NOATIME, opts); err != nil {
-		return fmt.Errorf("tmpfs mount failed at %s: %w", dir, err)
-	}
-	return nil
-}
-
-// UnmountTmpfs detaches a tmpfs mount.
-func UnmountTmpfs(dir string) error {
-	if err := unix.Unmount(dir, 0); err != nil {
-		return fmt.Errorf("tmpfs unmount failed at %s: %w", dir, err)
-	}
-	return nil
-}
-
 // MakeMountsPrivate disables mount propagation inside a new mount namespace so
-// workspace and tmpfs mounts never leak into the parent namespace.
+// workspace mounts never leak into the parent namespace.
 func MakeMountsPrivate() error {
 	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
 		return fmt.Errorf("make mounts private failed: %w", err)

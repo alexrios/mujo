@@ -52,19 +52,15 @@ func probeUserNS() error {
 	}
 	defer os.RemoveAll(tmp)
 	lower := filepath.Join(tmp, "lower")
-	troot := filepath.Join(tmp, "tmpfs")
 	if err := os.MkdirAll(lower, 0o700); err != nil {
 		return err
 	}
-	if err := overlay.MountTmpfs(troot, "1M"); err != nil {
-		return err
-	}
-	defer func() { _ = overlay.UnmountTmpfs(troot) }()
 	k := &overlay.KernelOverlay{
 		LowerDirs: []string{lower},
-		UpperDir:  filepath.Join(troot, "upper"),
-		WorkDir:   filepath.Join(troot, "work"),
-		MergedDir: filepath.Join(troot, "merged"),
+		UpperDir:  filepath.Join(tmp, "upper"),
+		WorkDir:   filepath.Join(tmp, "work"),
+		MergedDir: filepath.Join(tmp, "merged"),
+		Volatile:  true,
 	}
 	if err := k.Mount(); err != nil {
 		return err
@@ -75,37 +71,15 @@ func probeUserNS() error {
 func runServe(cfg serveConfig) error {
 	switch cfg.Backend {
 	case "", "fuse":
-		if cfg.Tmpfs != "" {
-			return fmt.Errorf("--tmpfs requires --backend kernel or auto")
-		}
 		cfg.Backend = "fuse"
 		return serveWithConfig(os.Stdin, os.Stdout, cfg)
 	case "kernel", "auto":
 	default:
 		return fmt.Errorf("unsupported backend %q (expected fuse, kernel, or auto)", cfg.Backend)
 	}
-	if cfg.Tmpfs != "" {
-		if err := overlay.ValidateTmpfsSize(cfg.Tmpfs); err != nil {
-			return err
-		}
-		if cfg.WSRoot == "" {
-			return fmt.Errorf("--ws-root is required when --tmpfs is set")
-		}
-		absRoot, err := filepath.Abs(cfg.WSRoot)
-		if err != nil {
-			return err
-		}
-		cfg.WSRoot = absRoot
-	}
 	if os.Getenv(userNSEnv) == "1" {
 		if err := overlay.MakeMountsPrivate(); err != nil {
 			return err
-		}
-		if cfg.Tmpfs != "" {
-			if err := overlay.MountTmpfs(cfg.WSRoot, cfg.Tmpfs); err != nil {
-				return err
-			}
-			defer func() { _ = overlay.UnmountTmpfs(cfg.WSRoot) }()
 		}
 		cfg.Backend = "kernel"
 		return serveWithConfig(os.Stdin, os.Stdout, cfg)
@@ -120,9 +94,6 @@ func runServe(cfg serveConfig) error {
 		probe.SysProcAttr = overlay.UserNSSysProcAttr()
 		if err := probe.Run(); err != nil {
 			fmt.Fprintf(os.Stderr, "kernel userns unavailable (%v); falling back to fuse\n", err)
-			if cfg.Tmpfs != "" {
-				return fmt.Errorf("--tmpfs unavailable with fuse fallback: %w", err)
-			}
 			cfg.Backend = "fuse"
 			return serveWithConfig(os.Stdin, os.Stdout, cfg)
 		}

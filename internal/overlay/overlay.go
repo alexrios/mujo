@@ -1,10 +1,8 @@
 package overlay
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -336,110 +334,6 @@ func (f *FuseOverlay) Unmount() error {
 		return fmt.Errorf("fusermount3 -u failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
-}
-
-// PersistentKernelOverlay reuses a single `podman unshare` helper process over
-// stdin/stdout line protocol (`MOUNT`, `UMOUNT`, `RM`) to amortize userns startup.
-type PersistentKernelOverlay struct {
-	mu     sync.Mutex
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout *bufio.Scanner
-}
-
-func StartPersistentKernelOverlay() (*PersistentKernelOverlay, error) {
-	script := `
-while IFS= read -r line; do
-  set -- $line
-  op="$1"
-  case "$op" in
-    MOUNT)
-      if mount -t overlay overlay -o "lowerdir=$2,upperdir=$3,workdir=$4" "$5" 2>&1; then
-        echo "OK"
-      else
-        echo "ERR mount failed"
-      fi
-      ;;
-    UMOUNT)
-      if umount "$2" 2>&1; then
-        echo "OK"
-      else
-        echo "ERR umount failed"
-      fi
-      ;;
-    RM)
-      if rm -rf "$2" 2>&1; then
-        echo "OK"
-      else
-        echo "ERR rm failed"
-      fi
-      ;;
-    QUIT)
-      echo "OK"
-      exit 0
-      ;;
-    *)
-      echo "ERR unknown op $op"
-      ;;
-  esac
-done
-`
-	cmd := exec.Command("podman", "unshare", "sh", "-c", script)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start podman unshare helper: %w", err)
-	}
-	return &PersistentKernelOverlay{
-		cmd:    cmd,
-		stdin:  stdin,
-		stdout: bufio.NewScanner(stdout),
-	}, nil
-}
-
-func (p *PersistentKernelOverlay) send(line string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if _, err := io.WriteString(p.stdin, line+"\n"); err != nil {
-		return err
-	}
-	if !p.stdout.Scan() {
-		return fmt.Errorf("helper EOF")
-	}
-	resp := p.stdout.Text()
-	if resp != "OK" {
-		return fmt.Errorf("helper error: %s", resp)
-	}
-	return nil
-}
-
-func (p *PersistentKernelOverlay) Mount(lowerDirs []string, upper, work, merged string) error {
-	for _, d := range []string{upper, work, merged} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			return err
-		}
-	}
-	return p.send(fmt.Sprintf("MOUNT %s %s %s %s", strings.Join(lowerDirs, ":"), upper, work, merged))
-}
-
-func (p *PersistentKernelOverlay) Unmount(merged string) error {
-	return p.send("UMOUNT " + merged)
-}
-
-func (p *PersistentKernelOverlay) RemoveAll(path string) error {
-	return p.send("RM " + path)
-}
-
-func (p *PersistentKernelOverlay) Close() error {
-	_ = p.send("QUIT")
-	_ = p.stdin.Close()
-	return p.cmd.Wait()
 }
 
 // BtrfsSubvol provides Btrfs subvolume snapshot helpers with auto-detection.

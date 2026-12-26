@@ -200,7 +200,7 @@ See [pool and discard measurements](docs/apfs-pool.md) and the [original APFS me
 ### Dependencies
 
 - **Runtime**:
-  - macOS with APFS, or Linux with `fuse-overlayfs` + `fusermount3` (unprivileged), kernel `overlayfs` (`podman unshare` or `CAP_SYS_ADMIN`), or a Btrfs mount (`btrfs-progs`).
+  - macOS with APFS, or Linux with `fuse-overlayfs` + `fusermount3` (default CLI), unprivileged kernel `overlayfs` inside `mujo serve --stdio --backend kernel` (pure Go `CLONE_NEWUSER | CLONE_NEWNS`, no `podman` or `sudo`), or a Btrfs mount (`btrfs-progs`).
   - Optional (shared mode): PostgreSQL 16+ and any S3-compatible object store (AWS S3, R2, MinIO).
   - Optional (observability): an OpenTelemetry Collector (`otelcol`) reachable via `OTEL_EXPORTER_OTLP_ENDPOINT`.
 - **Build & Development**:
@@ -221,7 +221,8 @@ mujo/
 │   ├── cas/             # LocalCAS, FastCDC, MJCM/MJCI binary codecs, XOR deltas, AES-256-GCM, 3-way merge
 │   ├── objectcas/       # S3 SigV4 client, NVMe pack cache, concurrent push, LocalHTTPServer
 │   ├── pgstore/         # PostgreSQL pgx/v5 + sqlc schema, queries, generated code, PGMetaStore
-│   ├── overlay/         # APFS clones, Freeze, FuseOverlay, PersistentKernelOverlay, BtrfsSubvol
+│   ├── overlay/         # APFS clones, Freeze, FuseOverlay, KernelOverlay, BtrfsSubvol
+│   ├── reflink/         # Cross-platform single-file CoW clone helpers (APFS / FICLONE)
 │   ├── manifest/        # Deterministic SHA-256 tree manifest hashing & verification
 │   └── metrics/         # OpenTelemetry SDK instruments (mujo.*) & OTLP/HTTP export to otelcol
 ├── hooks/               # SessionStart/Stop & SubagentStart/Stop auto-isolation hooks

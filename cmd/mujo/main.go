@@ -225,13 +225,11 @@ func main() {
 		fs := flag.NewFlagSet("serve", flag.ExitOnError)
 		stdio := fs.Bool("stdio", false, "serve JSONL requests over stdin/stdout")
 		backend := fs.String("backend", "fuse", "workspace backend on Linux: fuse|kernel|auto")
-		tmpfs := fs.String("tmpfs", "", "optional tmpfs size (e.g. 8G) for --ws-root inside kernel userns")
-		wsRoot := fs.String("ws-root", "", "directory to mount private tmpfs on when --tmpfs is set")
 		_ = fs.Parse(args)
 		if !*stdio || fs.NArg() != 0 {
 			usage()
 		}
-		die(runServe(serveConfig{Backend: *backend, Tmpfs: *tmpfs, WSRoot: *wsRoot}))
+		die(runServe(serveConfig{Backend: *backend}))
 	case "freeze":
 		fs := flag.NewFlagSet("freeze", flag.ExitOnError)
 		upper := fs.String("upper", "", "upperdir path")

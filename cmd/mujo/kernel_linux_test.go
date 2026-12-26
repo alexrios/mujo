@@ -11,20 +11,7 @@ import (
 	"mujo/internal/overlay"
 )
 
-func TestValidateTmpfsSize(t *testing.T) {
-	for _, valid := range []string{"1M", "64m", "8G", "4g", "512K", "256k", "50%", "1048576"} {
-		if err := overlay.ValidateTmpfsSize(valid); err != nil {
-			t.Errorf("ValidateTmpfsSize(%q) unexpected error: %v", valid, err)
-		}
-	}
-	for _, invalid := range []string{"", "8GB", "8G,mode=0777", "G", "-1M", "8 G", "abc"} {
-		if err := overlay.ValidateTmpfsSize(invalid); err == nil {
-			t.Errorf("ValidateTmpfsSize(%q) expected error, got nil", invalid)
-		}
-	}
-}
-
-func TestServeKernelTmpfsLifecycle(t *testing.T) {
+func TestServeKernelLifecycle(t *testing.T) {
 	root := t.TempDir()
 	bin := buildCLI(t, root)
 
@@ -37,11 +24,7 @@ func TestServeKernelTmpfsLifecycle(t *testing.T) {
 
 	src := filepath.Join(root, "src")
 	store := filepath.Join(root, "store")
-	wsRoot := filepath.Join(root, "tmpfs-ws")
 	if err := os.MkdirAll(src, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(wsRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(src, "hello.txt"), []byte("from-base"), 0o644); err != nil {
@@ -53,7 +36,7 @@ func TestServeKernelTmpfsLifecycle(t *testing.T) {
 
 	for _, backend := range []string{"kernel", "auto"} {
 		t.Run(backend, func(t *testing.T) {
-			cmd := exec.Command(bin, "serve", "--stdio", "--backend", backend, "--tmpfs", "64M", "--ws-root", wsRoot)
+			cmd := exec.Command(bin, "serve", "--stdio", "--backend", backend)
 			stdin, err := cmd.StdinPipe()
 			if err != nil {
 				t.Fatal(err)
@@ -90,7 +73,7 @@ func TestServeKernelTmpfsLifecycle(t *testing.T) {
 				return reply
 			}
 
-			ws := filepath.Join(wsRoot, "agent-"+backend)
+			ws := filepath.Join(root, "agent-"+backend)
 			r := rpc(request{ID: json.RawMessage(`1`), Op: "fork", Store: store, Branch: "b-" + backend, WS: ws, From: "main"})
 			if r["error"] != nil {
 				t.Fatalf("fork failed: %v", r)
@@ -99,13 +82,9 @@ func TestServeKernelTmpfsLifecycle(t *testing.T) {
 				t.Fatalf("expected backend=kernel, got %v", r)
 			}
 
-			r = rpc(request{ID: json.RawMessage(`2`), Op: "exec", WS: ws, Cmd: []string{"sh", "-c", "cat hello.txt && echo -n ':ok' > new.txt && rm hello.txt && df -T . | tail -n1"}})
-			if r["error"] != nil || r["exit_code"] != float64(0) {
+			r = rpc(request{ID: json.RawMessage(`2`), Op: "exec", WS: ws, Cmd: []string{"sh", "-c", "cat hello.txt && echo -n ':ok' > new.txt && rm hello.txt"}})
+			if r["error"] != nil || r["exit_code"] != float64(0) || r["stdout"] != "from-base" {
 				t.Fatalf("exec failed: %v", r)
-			}
-			outStr, _ := r["stdout"].(string)
-			if len(outStr) < len("from-base") || outStr[:len("from-base")] != "from-base" {
-				t.Fatalf("unexpected stdout: %q", outStr)
 			}
 
 			// Verify non-zero exit does not break the session.

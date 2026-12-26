@@ -23,8 +23,6 @@ type wakeFunc func(store string)
 
 type serveConfig struct {
 	Backend string
-	Tmpfs   string
-	WSRoot  string
 }
 
 func forkWorkspace(store, branch, ws, from, deps string, layers []string, wake wakeFunc) (map[string]any, error) {

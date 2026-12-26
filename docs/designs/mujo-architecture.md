@@ -2,13 +2,13 @@
 
 *   **Author:** Ephemeral-AI-Lab / mujo engineering team
 *   **Status:** Approved
-*   **Date:** 2026-12-12
+*   **Date:** 2026-12-26
 
 --------------------------------------------------------------------------------
 
 ## Overview
 
-`mujo` is a pure-Go (`CGO_ENABLED=0`) static CLI and library for parallel coding-agent workspaces. It decouples ephemeral workspace execution (native Linux copy-on-write filesystems: OverlayFS or Btrfs) from immutable portable checkpoint storage (content-addressed 4 MiB packfiles, compact binary manifests/indexes, optional AES-256-GCM encryption, and local or PostgreSQL + S3 metadata synchronization).
+`mujo` is a pure-Go (`CGO_ENABLED=0`) static CLI and library for parallel coding-agent workspaces. It decouples ephemeral workspace execution (native copy-on-write filesystems: macOS APFS `clonefile(2)`, Linux `fuse-overlayfs`, unprivileged in-process kernel `overlayfs` with `userxattr` + `volatile`, or Btrfs subvolumes) from immutable portable checkpoint storage (content-addressed 4 MiB packfiles, compact binary manifests/indexes, optional AES-256-GCM encryption, and local or PostgreSQL + S3 metadata synchronization).
 
 ## The Problem
 
@@ -20,7 +20,7 @@ Systems that place a FUSE daemon and database directly on the filesystem hot pat
 
 ## Goals
 
-*   Deliver a single static Linux binary (`CGO_ENABLED=0`, zero shared-library dependencies) covering local and distributed workspace lifecycles.
+*   Deliver a single static binary (`CGO_ENABLED=0`, zero shared-library dependencies) for Linux and macOS covering local and distributed workspace lifecycles, plus a persistent `mujo serve --stdio` session server.
 *   Bypass all CAS and database I/O for discarded attempts (`umount + rm -rf`).
 *   Preserve strict POSIX semantics on export and restore: file bytes, directories, permissions, symlinks, hardlink groups, OverlayFS whiteouts and opaque directories, sparse files (`SEEK_DATA`/`SEEK_HOLE`), and `user.*` extended attributes (`--no-xattrs` opt-in).
 *   Support crash-safe atomic branch-head updates (local `flock` + `fsync` + `rename`, or PostgreSQL compare-and-swap via `pgx/v5` + `sqlc`), bounded XOR delta chains (max depth 4), optional AES-256-GCM pack encryption (`MJCE\x01`), 3-way LCA branch merging, and TTL-based reader pins immune to online pack compaction.
@@ -30,7 +30,7 @@ Systems that place a FUSE daemon and database directly on the filesystem hot pat
 
 *   Replacing FUSE or Btrfs CoW for workloads dominated by frequent sparse 4 KiB in-place overwrites inside multi-100 MiB files on ext4 (where OverlayFS kernel copy-up copies the entire file).
 *   Providing a live POSIX network filesystem (NFS/SMB) or byte-range FUSE mount over remote S3 objects.
-*   Supporting native Windows or macOS OverlayFS execution (Linux only).
+*   Supporting native Windows execution (Linux and macOS only).
 
 ## Open Questions
 
@@ -56,13 +56,14 @@ Systems that place a FUSE daemon and database directly on the filesystem hot pat
 
 *Editable source: [mujo-architecture.excalidraw](../diagrams/mujo-architecture.excalidraw) ([SVG](../diagrams/mujo-architecture.svg)).*
 
-`mujo` is structured into six internal packages behind a single CLI entrypoint (`cmd/mujo`):
+`mujo` is structured into seven internal packages behind a single CLI entrypoint (`cmd/mujo`):
 
 ```mermaid
 flowchart TD
-    CLI["cmd/mujo (CLI & Lifecycle)"]
-    OV["internal/overlay (Freeze, FuseOverlay, PersistentKernelOverlay, BtrfsSubvol)"]
-    CAS["internal/cas (LocalCAS, FastCDC, MJCM/MJCI/MJCE, XOR Deltas, Merge, Compact)"]
+    CLI["cmd/mujo (CLI, serve --stdio, Lifecycle)"]
+    OV["internal/overlay (Freeze, FuseOverlay, KernelOverlay, BtrfsSubvol, APFS)"]
+    REF["internal/reflink (APFS clonefile / Linux FICLONE)"]
+    CAS["internal/cas (LocalCAS, FastCDC, MJCM/MJCI/MJCE, XOR Deltas, Merge, Compact, Lazy)"]
     OBJ["internal/objectcas (S3Client SigV4, PackCacheDir, ObjectCASStore)"]
     PG["internal/pgstore (pgx/v5 + sqlc: branches, commits, packs, reader_pins)"]
     MAN["internal/manifest (Deterministic SHA-256 Tree Verification)"]
@@ -74,13 +75,18 @@ flowchart TD
     CLI --> PG
     CLI --> MAN
     CLI --> MET
+    OV --> REF
     CAS --> OV
     CAS --> MET
     OBJ --> CAS
 ```
 
 ### Data Flow & Storage Formats
-1. **Execution (`internal/overlay`)**: Mounts an immutable lower tree (optionally stacked as `lowerdir=base:deps`) under a private `upperdir`. `Freeze` snapshots `upperdir` into an immutable generation using `ioctl(FICLONE)` reflink with parallel fallback, recording whiteouts (`0/0` char devs, `.wh.*`) and opaque directory xattrs.
+1. **Execution (`internal/overlay`, `internal/reflink`)**:
+   - **Linux**: mounts an immutable lower tree (optionally stacked with `--deps` and non-committed `--overlay` context layers) under a private `upperdir` via `fuse-overlayfs` (default CLI) or unprivileged in-process `KernelOverlay` (`CLONE_NEWUSER | CLONE_NEWNS` + `mount(2)` with `userxattr,volatile` inside `mujo serve --stdio --backend kernel|auto`).
+   - **macOS**: clones base files with APFS `clonefile(2)` backed by a 1-clone warm pool per store and an async 4-tree retirement queue (no FUSE or VM required).
+   - **Deferred init (`--lazy`)**: keeps a local CoW snapshot until the first commit, merge, restore, pin, or S3 push packs it into `LocalCAS`.
+   - `Freeze` snapshots Linux `upperdir` via `ioctl(FICLONE)` reflink (with parallel copy fallback) or diffs macOS workspace metadata against the local baseline, recording whiteouts (`0/0` char devs, `.wh.*`) and opaque directory xattrs.
 2. **Local CAS (`internal/cas`)**:
    - Files `< 128 KiB` are chunked directly; files `>= 128 KiB` use Gear-hash FastCDC (`16 KiB` min / `64 KiB` target / `256 KiB` max) with 32-byte BLAKE3 digests (`[digest.go:Digest]`).
    - Optional XOR deltas (`[delta.go:EncodeXORDelta]`) are bounded to `MaxDeltaChain = 4` and accepted only when the encoded delta is `< 85%` of the standalone encoded chunk.
@@ -126,7 +132,7 @@ flowchart TD
 - **Security**: Optional pack encryption uses AES-256-GCM (`MJCE\x01`) with a 12-byte random nonce per pack and `MJCE\x01` as AAD; key material is supplied via `--encrypt-key-hex` or `MUJO_ENCRYPT_KEY` (64 hex chars).
 - **Performance (v1/v2 empirical baseline)**:
   - Native OverlayFS + tracked CAS beat stock LayerFS 2.0.0 SQLite by 49.7% on 30-pair 10k-file metadata discard (`S/E = 2.21`), 80.3% on 256 MiB fork-and-discard, and 72.3% on 100 MiB atomic-rename saves.
-  - Binary `MJCM`/`MJCI` framing, directory-sharded `unix.Openat` restores, `--file-cache --readonly-base` hardlinking, and persistent kernel `overlayfs` eliminate both Python export overhead and per-fork `podman unshare` (~170 ms) spawn overhead.
+  - Binary `MJCM`/`MJCI` framing, directory-sharded `unix.Openat` restores, `--file-cache --readonly-base` hardlinking, and in-process unprivileged `KernelOverlay` (`userxattr,volatile`) eliminate both Python export overhead and per-workspace `fuse-overlayfs` / `podman unshare` daemon overhead.
   - Known boundary: sparse 4 KiB in-place overwrites on 100 MiB files on ext4 OverlayFS incur full-file copy-up (~117 ms vs `0.7 ms` in stock LayerFS); use Btrfs snapshots or LayerFS for that workload class.
 
 ### Additional Resources
@@ -144,7 +150,7 @@ All core packages are implemented and verified in the `mujo` repository:
 1. `internal/cas/` — `LocalCAS`, FastCDC, `MJCM`/`MJCI`/`MJCE` codecs, XOR deltas, 3-way merge, TTL pins, compaction, queued exporter.
 2. `internal/objectcas/` — `S3Client` (SigV4), `ObjectCASStore` with `PackCacheDir` and concurrent pack upload, `LocalHTTPServer`.
 3. `internal/pgstore/` — `schema.sql`, `queries.sql`, `sqlc`-generated `pgx/v5` bindings, `PGMetaStore`.
-4. `internal/overlay/`, `internal/manifest/`, `internal/metrics/`, `cmd/mujo/` — CoW workspace backends, deterministic SHA-256 tree verification, OpenTelemetry OTLP metrics, CLI.
+4. `internal/overlay/`, `internal/reflink/`, `internal/manifest/`, `internal/metrics/`, `cmd/mujo/` — CoW workspace backends, single-file reflink helpers, deterministic SHA-256 tree verification, OpenTelemetry OTLP metrics, CLI, and `serve --stdio`.
 
 ### Verification Plan
 

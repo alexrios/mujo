@@ -5,11 +5,12 @@
 
 ## Stdio protocol
 
-`mujo serve --stdio` reads UTF-8 JSON Lines from stdin. It handles requests in order and writes one JSON object to stdout per input line. Logs go to stderr. Keep requests below 64 KiB. The optional `id` is echoed when decoded. The client controls paths with the same filesystem privileges as the CLI. Connect only a trusted caller.
+`mujo serve --stdio [--backend fuse|kernel|auto]` reads UTF-8 JSON Lines from stdin. On Linux, `--backend fuse` (default) uses `fuse-overlayfs` so host tools can browse `merged`; `--backend kernel` re-execs once into an unprivileged user+mount namespace (`CLONE_NEWUSER | CLONE_NEWNS`) and mounts kernel `overlayfs` directly via `mount(2)` with `userxattr,volatile` (zero `sudo`, zero `podman`, zero FUSE daemons, automatic kernel teardown on exit); `--backend auto` probes userns kernel overlay and falls back to `fuse`. It handles requests in order and writes one JSON object to stdout per input line. Logs go to stderr. Keep requests below 64 KiB. The optional `id` is echoed when decoded. The client controls paths with the same filesystem privileges as the CLI. Connect only a trusted caller.
 
 | Operation | Required fields | Optional fields | Successful response |
 |---|---|---|---|
-| `fork` | `op`, `store`, `branch`, `ws` | `id`, `from` (default `main`), `deps`, `overlays` (array of directories, last wins) | `workspace`, `merged`, `branch`, `parent`, plus `pool_hit` on macOS |
+| `fork` | `op`, `store`, `branch`, `ws` | `id`, `from` (default `main`), `deps`, `overlays` (array of directories, last wins) | `workspace`, `merged`, `branch`, `parent`, plus `backend: "kernel"` on Linux kernel backend or `pool_hit` on macOS |
+| `exec` | `op`, `ws`, `cmd` (array of argv strings) | `id` | `exit_code`, `stdout`, `stderr` (runs inside `merged`, so it works inside private `kernel` mount namespaces) |
 | `discard` | `op`, `ws` | `id` | `discarded`, plus `cleanup_pending` on macOS |
 
 The standalone CLI also accepts an empty directory for `fork --ws`. Use a dedicated directory. A successful `discard` removes the entire workspace. Keep `ws.json` and its workspace in place. New forks persist absolute paths, so subsequent commands can run from another working directory if `--ws` points to the original workspace. For older workspaces with relative metadata, finish from the original working directory.
