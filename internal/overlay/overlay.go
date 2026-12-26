@@ -104,7 +104,7 @@ func FreezeWithExcludes(upper, out string, excludePaths map[string]struct{}) (*F
 		if err := os.MkdirAll(dstDir, 0o755); err != nil {
 			return nil, err
 		}
-		if runtime.GOOS == "darwin" && relDir != "" {
+		if relDir != "" {
 			if err := copyUserXattrs(srcDir, dstDir); err != nil {
 				return nil, err
 			}

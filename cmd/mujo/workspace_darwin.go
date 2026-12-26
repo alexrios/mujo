@@ -83,10 +83,14 @@ func (l *links) clone(src, dst string, info fs.FileInfo) error {
 func probeUserNS() error { return fmt.Errorf("kernel userns requires Linux") }
 
 func runServe(cfg serveConfig) error {
-	if cfg.Backend == "kernel" {
+	switch cfg.Backend {
+	case "", "fuse", "auto":
+		return serveWithConfig(os.Stdin, os.Stdout, serveConfig{})
+	case "kernel":
 		return fmt.Errorf("--backend kernel requires Linux")
+	default:
+		return fmt.Errorf("unsupported backend %q (expected fuse, kernel, or auto)", cfg.Backend)
 	}
-	return serveWithConfig(os.Stdin, os.Stdout, serveConfig{})
 }
 
 func (m wsMeta) baseline() string { return filepath.Join(m.WorkDir, "baseline.gob") }

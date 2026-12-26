@@ -4,7 +4,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
+	"syscall"
 
 	"mujo/internal/overlay"
 )
@@ -37,7 +40,7 @@ func discardWorkspace(ws string, _ map[string]any, _ wakeFunc) error {
 	if err := meta.unmount(); err != nil {
 		return err
 	}
-	return os.RemoveAll(ws)
+	return overlay.RemoveAllForce(ws)
 }
 
 func maintain(string) error { return fmt.Errorf("APFS requires macOS") }
@@ -50,7 +53,7 @@ func probeUserNS() error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmp)
+	defer overlay.RemoveAllForce(tmp)
 	lower := filepath.Join(tmp, "lower")
 	if err := os.MkdirAll(lower, 0o700); err != nil {
 		return err
@@ -77,13 +80,17 @@ func runServe(cfg serveConfig) error {
 	default:
 		return fmt.Errorf("unsupported backend %q (expected fuse, kernel, or auto)", cfg.Backend)
 	}
-	if os.Getenv(userNSEnv) == "1" {
+	// Trust MUJO_IN_USERNS only when actually running as mapped UID 0, and clear
+	// it immediately so child processes launched by exec never inherit it.
+	if os.Getenv(userNSEnv) == "1" && os.Geteuid() == 0 {
+		_ = os.Unsetenv(userNSEnv)
 		if err := overlay.MakeMountsPrivate(); err != nil {
 			return err
 		}
 		cfg.Backend = "kernel"
 		return serveWithConfig(os.Stdin, os.Stdout, cfg)
 	}
+	_ = os.Unsetenv(userNSEnv)
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -101,13 +108,37 @@ func runServe(cfg serveConfig) error {
 
 	// Re-exec self inside an unprivileged user+mount namespace so mount(2)
 	// runs directly in-process without podman, sudo, or fuse-overlayfs daemons.
+	// Pin the parent OS thread so Pdeathsig fires only when this wrapper exits.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	cmd := exec.Command(exe, os.Args[1:]...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Env = append(os.Environ(), userNSEnv+"=1")
-	cmd.SysProcAttr = overlay.UserNSSysProcAttr()
-	return cmd.Run()
+	attr := overlay.UserNSSysProcAttr()
+	attr.Pdeathsig = syscall.SIGKILL
+	cmd.SysProcAttr = attr
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case s := <-sigs:
+				_ = cmd.Process.Signal(s)
+			case <-done:
+				return
+			}
+		}
+	}()
+	err = cmd.Wait()
+	signal.Stop(sigs)
+	close(done)
+	return err
 }
 
 func (m *wsMeta) acquireLayers(result map[string]any, wake wakeFunc, layers []string) ([]string, error) {
@@ -129,7 +160,7 @@ func (m *wsMeta) acquireLayers(result map[string]any, wake wakeFunc, layers []st
 func (m wsMeta) rollback() {
 	if m.unmount() == nil {
 		for _, p := range []string{m.MergedDir, m.WorkDir, m.UpperDir} {
-			_ = os.Remove(p)
+			_ = overlay.RemoveAllForce(p)
 		}
 	}
 }

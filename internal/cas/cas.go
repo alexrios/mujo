@@ -24,7 +24,10 @@ import (
 	"mujo/internal/reflink"
 )
 
-const PackTargetBytes = 4 * 1024 * 1024
+const (
+	PackTargetBytes      = 4 * 1024 * 1024
+	MaxAllowedDeltaChain = 16
+)
 
 var (
 	zstdEncPool = sync.Pool{
@@ -272,6 +275,10 @@ func (s *LocalCAS) saveIndex(idx *StoreIndex) error {
 }
 
 func (s *LocalCAS) loadManifest(commit string) (*CommitManifest, error) {
+	d, err := ParseDigest(commit)
+	if err != nil || d.IsZero() {
+		return nil, fmt.Errorf("invalid commit digest %q", commit)
+	}
 	data, err := os.ReadFile(filepath.Join(s.Dir, "manifests", commit+".json"))
 	if err != nil {
 		return nil, err
@@ -280,8 +287,13 @@ func (s *LocalCAS) loadManifest(commit string) (*CommitManifest, error) {
 }
 
 func (s *LocalCAS) ResolveRef(ref string) (string, error) {
-	if data, err := os.ReadFile(filepath.Join(s.Dir, "refs", ref)); err == nil {
-		return strings.TrimSpace(string(data)), nil
+	if ref == "" {
+		return "", fmt.Errorf("empty ref or commit")
+	}
+	if filepath.IsLocal(ref) && filepath.Clean(ref) == ref && ref != "." {
+		if data, err := os.ReadFile(filepath.Join(s.Dir, "refs", ref)); err == nil {
+			return strings.TrimSpace(string(data)), nil
+		}
 	}
 	if id, ok := ParseLazyID(ref); ok {
 		if fi, err := os.Stat(s.LazyDir(id)); err == nil && fi.IsDir() {
@@ -289,15 +301,17 @@ func (s *LocalCAS) ResolveRef(ref string) (string, error) {
 		}
 		if data, err := os.ReadFile(s.lazyPromotedPath(id)); err == nil {
 			commit := strings.TrimSpace(string(data))
-			if commit != "" {
+			if d, derr := ParseDigest(commit); derr == nil && !d.IsZero() {
 				if _, merr := os.Stat(filepath.Join(s.Dir, "manifests", commit+".json")); merr == nil {
 					return commit, nil
 				}
 			}
 		}
 	}
-	if _, err := os.Stat(filepath.Join(s.Dir, "manifests", ref+".json")); err == nil {
-		return ref, nil
+	if d, err := ParseDigest(ref); err == nil && !d.IsZero() {
+		if _, err := os.Stat(filepath.Join(s.Dir, "manifests", ref+".json")); err == nil {
+			return ref, nil
+		}
 	}
 	return "", fmt.Errorf("unknown ref or commit: %s", ref)
 }
@@ -744,6 +758,9 @@ func (s *LocalCAS) exportLocked(opts ExportOptions, writeRef bool) (*ExportRepor
 	if opts.MaxDeltaChain == 0 {
 		opts.MaxDeltaChain = 4
 	}
+	if opts.MaxDeltaChain > MaxAllowedDeltaChain {
+		return nil, fmt.Errorf("max delta chain %d exceeds limit %d", opts.MaxDeltaChain, MaxAllowedDeltaChain)
+	}
 
 	if err := s.ensureDirs(); err != nil {
 		return nil, err
@@ -843,6 +860,24 @@ func (s *LocalCAS) exportLocked(opts ExportOptions, writeRef bool) (*ExportRepor
 		for k := range entries {
 			if k == wh || strings.HasPrefix(k, prefix) {
 				delete(entries, k)
+			}
+		}
+	}
+
+	// On Linux OverlayFS, replacing a directory with a file/symlink overwrites
+	// the whiteout without marking the old directory opaque, so drop inherited
+	// descendants before repairing external hardlinks.
+	if opts.Upper != "" {
+		for _, it := range items {
+			if !it.info.IsDir() {
+				if pe, ok := entries[it.rel]; ok && pe.Type == "D" {
+					prefix := it.rel + "/"
+					for k := range entries {
+						if strings.HasPrefix(k, prefix) {
+							delete(entries, k)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -1029,11 +1064,29 @@ func (s *LocalCAS) exportLocked(opts ExportOptions, writeRef bool) (*ExportRepor
 								}
 								n, rerr := f.ReadAt(buf[:toRead], off)
 								if n == 0 && rerr != nil {
+									if rerr != io.EOF {
+										f.Close()
+										errOnce.Do(func() { firstErr = fmt.Errorf("read sparse %s: %w", job.full, rerr) })
+										return
+									}
 									break
 								}
 								extDigests = append(extDigests, processChunk(buf[:n], ZeroDigest, &newChunks))
 								off += int64(n)
 								remaining -= uint64(n)
+								if rerr != nil {
+									if rerr != io.EOF {
+										f.Close()
+										errOnce.Do(func() { firstErr = fmt.Errorf("read sparse %s: %w", job.full, rerr) })
+										return
+									}
+									break
+								}
+							}
+							if remaining > 0 {
+								f.Close()
+								errOnce.Do(func() { firstErr = fmt.Errorf("short read on sparse %s: %d bytes remaining", job.full, remaining) })
+								return
 							}
 							extents = append(extents, DataExtent{
 								Offset: re.Offset,
@@ -1339,10 +1392,30 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 	var totalRegFiles uint64
 
 	keys := make([]string, 0, len(man.Entries))
-	for k := range man.Entries {
+	for k, e := range man.Entries {
+		if overlay.NormalizeRelPath(k) != k {
+			return nil, fmt.Errorf("invalid manifest entry path %q", k)
+		}
+		if e.HardlinkTo != "" && overlay.NormalizeRelPath(e.HardlinkTo) != e.HardlinkTo {
+			return nil, fmt.Errorf("invalid hardlink target %q for %q", e.HardlinkTo, k)
+		}
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	// Reject manifests where a non-directory entry is a path ancestor of another entry
+	// (prevents EISDIR and symlink directory-escape writes outside opts.Out).
+	for _, k := range keys {
+		for cur := k; ; {
+			idxSlash := strings.LastIndexByte(cur, '/')
+			if idxSlash < 0 {
+				break
+			}
+			cur = cur[:idxSlash]
+			if anc, ok := man.Entries[cur]; ok && anc.Type != "D" {
+				return nil, fmt.Errorf("invalid manifest: non-directory %q conflicts with descendant %q", cur, k)
+			}
+		}
+	}
 
 	for _, rel := range keys {
 		e := man.Entries[rel]
@@ -1452,13 +1525,16 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 					// Hyp #1B: Local Read-Only File CAS Cache fast path
 					if opts.FileCache != "" && len(rf.extents) == 0 && !rf.fileHash.IsZero() && (opts.NoXattrs || len(rf.xattrs) == 0) {
 						cached := fileCachePath(opts.FileCache, rf.fileHash)
-						if _, statErr := os.Stat(cached); statErr == nil {
+						if cInfo, statErr := os.Stat(cached); statErr == nil {
 							var hitOK bool
-							if opts.ReadonlyBase && hasDirFD {
+							modeOK := !opts.FileCacheKeepMode || cInfo.Mode().Perm() == os.FileMode(rf.mode&0o777)
+							if opts.ReadonlyBase && modeOK && hasDirFD {
+								_ = unix.Unlinkat(dirFD, rf.baseName, 0)
 								if err := unix.Linkat(unix.AT_FDCWD, cached, dirFD, rf.baseName, 0); err == nil {
 									hitOK = true
 								}
-							} else if opts.ReadonlyBase {
+							} else if opts.ReadonlyBase && modeOK {
+								_ = os.Remove(dst)
 								if err := os.Link(cached, dst); err == nil {
 									hitOK = true
 								}
@@ -1468,6 +1544,7 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 								if !hasDirFD {
 									dirFD, name = unix.AT_FDCWD, dst
 								}
+								_ = unix.Unlinkat(dirFD, name, 0)
 								hitOK = copyCacheFile(cached, dst, dirFD, name, rf.mode) == nil
 							}
 							if hitOK {
@@ -1479,19 +1556,27 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 						cacheMisses.Add(1)
 					}
 
+					// Keep owner rw while writing user.* xattrs on Linux, then apply final mode.
+					openMode := rf.mode
+					needXattrs := !opts.NoXattrs && len(rf.xattrs) > 0
+					if needXattrs && openMode&0o200 == 0 {
+						openMode |= 0o200
+					}
 					var fd int
 					var err error
 					if hasDirFD {
-						fd, err = unix.Openat(dirFD, rf.baseName, unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC, rf.mode)
+						_ = unix.Unlinkat(dirFD, rf.baseName, 0)
+						fd, err = unix.Openat(dirFD, rf.baseName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, openMode)
 					} else {
-						fd, err = unix.Open(dst, unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC, rf.mode)
+						_ = os.Remove(dst)
+						fd, err = unix.Open(dst, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, openMode)
 					}
 					if err != nil {
 						errOnce.Do(func() { firstErr = fmt.Errorf("openat %s: %w", dst, err) })
 						return
 					}
 
-					if len(rf.extents) > 0 {
+					if len(rf.extents) > 0 || (rf.size > 0 && len(rf.chunks) == 0) {
 						sparseCount.Add(1)
 						if err := unix.Ftruncate(fd, int64(rf.size)); err != nil {
 							_ = unix.Close(fd)
@@ -1509,25 +1594,39 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 									return
 								}
 								rawBuf = raw
-								if _, werr := unix.Pwrite(fd, raw, off); werr != nil {
-									_ = unix.Close(fd)
-									errOnce.Do(func() { firstErr = werr })
-									return
+								for rem := raw; len(rem) > 0; {
+									n, werr := unix.Pwrite(fd, rem, off)
+									if werr != nil {
+										_ = unix.Close(fd)
+										errOnce.Do(func() { firstErr = werr })
+										return
+									}
+									off += int64(n)
+									rem = rem[n:]
 								}
-								off += int64(len(raw))
 								written += uint64(len(raw))
 								chunksRead.Add(1)
 							}
 						}
-						if err := restoreFileMode(fd, rf.mode); err != nil {
+						if needXattrs {
+							if err := WriteUserXattrs(dst, rf.xattrs); err != nil {
+								_ = unix.Close(fd)
+								errOnce.Do(func() { firstErr = fmt.Errorf("xattrs %s: %w", dst, err) })
+								return
+							}
+						}
+						if openMode != rf.mode {
+							if err := unix.Fchmod(fd, rf.mode); err != nil {
+								_ = unix.Close(fd)
+								errOnce.Do(func() { firstErr = fmt.Errorf("chmod %s: %w", dst, err) })
+								return
+							}
+						} else if err := restoreFileMode(fd, rf.mode); err != nil {
 							_ = unix.Close(fd)
 							errOnce.Do(func() { firstErr = fmt.Errorf("chmod %s: %w", dst, err) })
 							return
 						}
 						_ = unix.Close(fd)
-						if !opts.NoXattrs && len(rf.xattrs) > 0 {
-							_ = WriteUserXattrs(dst, rf.xattrs)
-						}
 						bytesRestored.Add(written)
 						continue
 					}
@@ -1553,15 +1652,25 @@ func (s *LocalCAS) RestoreWithOptions(opts RestoreOptions) (*RestoreReport, erro
 						written += uint64(len(raw))
 						chunksRead.Add(1)
 					}
-					if err := restoreFileMode(fd, rf.mode); err != nil {
+					if needXattrs {
+						if err := WriteUserXattrs(dst, rf.xattrs); err != nil {
+							_ = unix.Close(fd)
+							errOnce.Do(func() { firstErr = fmt.Errorf("xattrs %s: %w", dst, err) })
+							return
+						}
+					}
+					if openMode != rf.mode {
+						if err := unix.Fchmod(fd, rf.mode); err != nil {
+							_ = unix.Close(fd)
+							errOnce.Do(func() { firstErr = fmt.Errorf("chmod %s: %w", dst, err) })
+							return
+						}
+					} else if err := restoreFileMode(fd, rf.mode); err != nil {
 						_ = unix.Close(fd)
 						errOnce.Do(func() { firstErr = fmt.Errorf("chmod %s: %w", dst, err) })
 						return
 					}
 					_ = unix.Close(fd)
-					if !opts.NoXattrs && len(rf.xattrs) > 0 {
-						_ = WriteUserXattrs(dst, rf.xattrs)
-					}
 					if opts.FileCache != "" && !rf.fileHash.IsZero() {
 						populateFileCache(opts.FileCache, rf.fileHash, dst, rf.mode, opts.FileCacheKeepMode)
 						if opts.ReadonlyBase && !opts.FileCacheKeepMode {
@@ -1866,14 +1975,35 @@ func (s *LocalCAS) Compact(deadThreshold float64) (*CompactReport, error) {
 		}
 	}
 
-	var packsRepacked, packsDeleted, packsPinnedSkipped uint64
-	var newPackBuf []byte
+	var packsRepacked, packsDeleted, packsPinnedSkipped, repackedWritten uint64
+	newPackBuf := make([]byte, 0, PackTargetBytes)
+	writtenPIDs := make(map[string]struct{})
 	type repackedEntry struct {
 		dig Digest
 		off uint64
 		loc ChunkLoc
 	}
 	var newPackEntries []repackedEntry
+	flushRepacked := func() error {
+		if len(newPackEntries) == 0 {
+			return nil
+		}
+		sum := blake3.Sum256(newPackBuf)
+		pid := hex.EncodeToString(sum[:16])
+		if err := atomicWrite(filepath.Join(s.Dir, "packs", pid+".pack"), newPackBuf); err != nil {
+			return err
+		}
+		writtenPIDs[pid] = struct{}{}
+		repackedWritten += uint64(len(newPackBuf))
+		for _, re := range newPackEntries {
+			re.loc.PackID = pid
+			re.loc.Offset = re.off
+			idx.Chunks[re.dig] = re.loc
+		}
+		newPackBuf = newPackBuf[:0]
+		newPackEntries = newPackEntries[:0]
+		return nil
+	}
 	var obsoletePacks []struct {
 		pid string
 		sz  uint64
@@ -1898,6 +2028,11 @@ func (s *LocalCAS) Compact(deadThreshold float64) (*CompactReport, error) {
 		if digs := liveChunksPerPack[pid]; len(digs) > 0 {
 			for _, dig := range digs {
 				loc := idx.Chunks[dig]
+				if len(newPackEntries) > 0 && len(newPackBuf)+int(loc.CompLen) > PackTargetBytes {
+					if err := flushRepacked(); err != nil {
+						return nil, err
+					}
+				}
 				buf := make([]byte, loc.CompLen)
 				if err := pcache.readAt(pid, buf, loc.Offset); err != nil {
 					return nil, err
@@ -1914,20 +2049,8 @@ func (s *LocalCAS) Compact(deadThreshold float64) (*CompactReport, error) {
 		}{pid: pid, sz: totalBytes})
 	}
 
-	var newPID string
-	var repackedWritten uint64
-	if len(newPackEntries) > 0 {
-		sum := blake3.Sum256(newPackBuf)
-		newPID = hex.EncodeToString(sum[:16])
-		if err := atomicWrite(filepath.Join(s.Dir, "packs", newPID+".pack"), newPackBuf); err != nil {
-			return nil, err
-		}
-		repackedWritten = uint64(len(newPackBuf))
-		for _, re := range newPackEntries {
-			re.loc.PackID = newPID
-			re.loc.Offset = re.off
-			idx.Chunks[re.dig] = re.loc
-		}
+	if err := flushRepacked(); err != nil {
+		return nil, err
 	}
 
 	for dig, loc := range idx.Chunks {
@@ -1943,9 +2066,9 @@ func (s *LocalCAS) Compact(deadThreshold float64) (*CompactReport, error) {
 
 	var deletedBytes uint64
 	for _, ob := range obsoletePacks {
-		// Never delete the newly written repacked pack if an obsolete orphan
+		// Never delete any newly written repacked pack if an obsolete orphan
 		// pack happened to share the exact same content hash.
-		if newPID != "" && ob.pid == newPID {
+		if _, keep := writtenPIDs[ob.pid]; keep {
 			continue
 		}
 		p := filepath.Join(s.Dir, "packs", ob.pid+".pack")

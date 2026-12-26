@@ -41,6 +41,9 @@ func (k *KernelOverlay) Mount() error {
 	if k.Volatile {
 		opts += ",volatile"
 	}
+	if len(opts) >= unix.Getpagesize() {
+		return fmt.Errorf("kernel overlay mount options exceed page size (%d >= %d bytes)", len(opts), unix.Getpagesize())
+	}
 	if err := unix.Mount("overlay", k.MergedDir, "overlay", 0, opts); err != nil {
 		return fmt.Errorf("kernel overlay mount failed: %w", err)
 	}

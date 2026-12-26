@@ -63,7 +63,7 @@ func (r *binReader) str() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if r.pos+int(n) > len(r.b) {
+	if n > uint64(len(r.b)-r.pos) {
 		return "", io.ErrUnexpectedEOF
 	}
 	s := string(r.b[r.pos : r.pos+int(n)])
@@ -76,7 +76,7 @@ func (r *binReader) digest32() (Digest, error) {
 	if err != nil {
 		return ZeroDigest, err
 	}
-	if r.pos+int(n) > len(r.b) {
+	if n > uint64(len(r.b)-r.pos) {
 		return ZeroDigest, io.ErrUnexpectedEOF
 	}
 	raw := r.b[r.pos : r.pos+int(n)]
@@ -188,6 +188,9 @@ func DecodeManifest(data []byte) (*CommitManifest, error) {
 	}
 	var parents []string
 	if np > 0 {
+		if np > uint64(len(r.b)-r.pos) {
+			return nil, io.ErrUnexpectedEOF
+		}
 		parents = make([]string, np)
 		for i := range parents {
 			parents[i], err = r.str()
@@ -200,6 +203,9 @@ func DecodeManifest(data []byte) (*CommitManifest, error) {
 	if err != nil {
 		return nil, err
 	}
+	if ne > uint64(len(r.b)-r.pos) {
+		return nil, io.ErrUnexpectedEOF
+	}
 	entries := make(map[string]ManifestEntry, ne)
 	for i := uint64(0); i < ne; i++ {
 		path, err := r.str()
@@ -210,11 +216,16 @@ func DecodeManifest(data []byte) (*CommitManifest, error) {
 		if err != nil {
 			return nil, err
 		}
-		tstr := "F"
-		if tb == 1 {
+		var tstr string
+		switch tb {
+		case 1:
 			tstr = "D"
-		} else if tb == 2 {
+		case 2:
 			tstr = "L"
+		case 3:
+			tstr = "F"
+		default:
+			return nil, fmt.Errorf("invalid mjcm entry type %d", tb)
 		}
 		mode, err := r.uvarint()
 		if err != nil {
@@ -242,6 +253,9 @@ func DecodeManifest(data []byte) (*CommitManifest, error) {
 		}
 		var chunks []Digest
 		if nc > 0 {
+			if nc > uint64(len(r.b)-r.pos) {
+				return nil, io.ErrUnexpectedEOF
+			}
 			chunks = make([]Digest, nc)
 			for j := range chunks {
 				chunks[j], err = r.digest32()
@@ -256,6 +270,9 @@ func DecodeManifest(data []byte) (*CommitManifest, error) {
 		}
 		var extents []DataExtent
 		if nexts > 0 {
+			if nexts > uint64(len(r.b)-r.pos) {
+				return nil, io.ErrUnexpectedEOF
+			}
 			extents = make([]DataExtent, nexts)
 			for j := range extents {
 				off, err := r.uvarint()
@@ -269,6 +286,9 @@ func DecodeManifest(data []byte) (*CommitManifest, error) {
 				ec, err := r.uvarint()
 				if err != nil {
 					return nil, err
+				}
+				if ec > uint64(len(r.b)-r.pos) {
+					return nil, io.ErrUnexpectedEOF
 				}
 				echunks := make([]Digest, ec)
 				for k := range echunks {
@@ -286,6 +306,9 @@ func DecodeManifest(data []byte) (*CommitManifest, error) {
 		}
 		var xattrs map[string]string
 		if nx > 0 {
+			if nx > uint64(len(r.b)-r.pos) {
+				return nil, io.ErrUnexpectedEOF
+			}
 			xattrs = make(map[string]string, nx)
 			for j := uint64(0); j < nx; j++ {
 				xk, err := r.str()
@@ -358,6 +381,9 @@ func DecodeIndex(data []byte) (*StoreIndex, error) {
 	if err != nil {
 		return nil, err
 	}
+	if n > uint64(len(r.b)-r.pos) {
+		return nil, io.ErrUnexpectedEOF
+	}
 	chunks := make(map[Digest]ChunkLoc, n)
 	for i := uint64(0); i < n; i++ {
 		dig, err := r.digest32()
@@ -384,9 +410,14 @@ func DecodeIndex(data []byte) (*StoreIndex, error) {
 		if err != nil {
 			return nil, err
 		}
-		comp := "none"
-		if cb == 1 {
+		var comp string
+		switch cb {
+		case 0:
+			comp = "none"
+		case 1:
 			comp = "zstd"
+		default:
+			return nil, fmt.Errorf("invalid mjci compression tag %d", cb)
 		}
 		dbase, err := r.digest32()
 		if err != nil {

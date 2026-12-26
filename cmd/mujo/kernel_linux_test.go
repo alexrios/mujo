@@ -202,6 +202,10 @@ func TestServeKernelLifecycle(t *testing.T) {
 		if r := rpc(request{ID: json.RawMessage(`1`), Op: "fork", Store: store, Branch: "b-commit", WS: ws, From: "main"}); r["error"] != nil {
 			t.Fatalf("fork failed: %v", r)
 		}
+		// Standalone mujo exec must refuse kernel-namespace workspaces.
+		if out, err := exec.Command(bin, "exec", "--ws", ws, "--", "true").CombinedOutput(); err == nil {
+			t.Fatalf("expected standalone exec to reject kernel workspace, got ok: %s", out)
+		}
 		// Add a file and delete hello.txt (kernel userxattr whiteout) + replace an opaque dir.
 		r := rpc(request{ID: json.RawMessage(`2`), Op: "exec", WS: ws, Cmd: []string{"sh", "-c", "printf 'committed-from-kernel' > new.txt && rm hello.txt"}})
 		if r["error"] != nil || r["exit_code"] != float64(0) {

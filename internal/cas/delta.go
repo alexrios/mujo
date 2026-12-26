@@ -10,7 +10,7 @@ import (
 // [uint32_le target_len][xor(target[:common], base[:common])][target[common:]]
 // When paired with Zstd, unchanged regions XOR to 0x00 and compress to ~0 bytes.
 func EncodeXORDelta(base, target []byte) []byte {
-	if len(target) > math.MaxUint32 {
+	if uint64(len(target)) > math.MaxUint32 {
 		panic(fmt.Sprintf("xor delta target length %d exceeds uint32 max", len(target)))
 	}
 	common := len(base)

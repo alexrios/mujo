@@ -119,7 +119,7 @@ func checkCloneFS(src, parent string) error {
 	if err := unix.Stat(parent, &parentStat); err != nil {
 		return err
 	}
-	sameBtrfs := a.Type == unix.BTRFS_SUPER_MAGIC && b.Type == a.Type && a.Fsid == b.Fsid
+	sameBtrfs := uint32(a.Type) == uint32(unix.BTRFS_SUPER_MAGIC) && b.Type == a.Type && a.Fsid == b.Fsid
 	if srcStat.Dev != parentStat.Dev && !sameBtrfs {
 		return fmt.Errorf("%w: different filesystems: %w", ErrCoWUnsupported, unix.EXDEV)
 	}

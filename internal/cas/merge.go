@@ -273,6 +273,7 @@ func (s *LocalCAS) Merge(targetBranch, fromRef, policy string) (*MergeReport, er
 	sort.Strings(paths)
 
 	mergedEntries := make(map[string]ManifestEntry, len(oursMan.Entries))
+	mergedSrc := make(map[string]string, len(oursMan.Entries))
 	conflicts := make([]MergeConflict, 0)
 
 	for _, p := range paths {
@@ -287,6 +288,7 @@ func (s *LocalCAS) Merge(targetBranch, fromRef, policy string) (*MergeReport, er
 		if oSameTheirs {
 			if oOk {
 				mergedEntries[p] = oEnt
+				mergedSrc[p] = "same"
 			}
 			continue
 		}
@@ -294,6 +296,7 @@ func (s *LocalCAS) Merge(targetBranch, fromRef, policy string) (*MergeReport, er
 			// Only theirs changed
 			if tOk {
 				mergedEntries[p] = tEnt
+				mergedSrc[p] = "theirs"
 			}
 			continue
 		}
@@ -301,6 +304,7 @@ func (s *LocalCAS) Merge(targetBranch, fromRef, policy string) (*MergeReport, er
 			// Only ours changed
 			if oOk {
 				mergedEntries[p] = oEnt
+				mergedSrc[p] = "ours"
 			}
 			continue
 		}
@@ -318,10 +322,12 @@ func (s *LocalCAS) Merge(targetBranch, fromRef, policy string) (*MergeReport, er
 		if policy == "ours" {
 			if oOk {
 				mergedEntries[p] = oEnt
+				mergedSrc[p] = "ours"
 			}
 		} else if policy == "theirs" {
 			if tOk {
 				mergedEntries[p] = tEnt
+				mergedSrc[p] = "theirs"
 			}
 		}
 	}
@@ -337,6 +343,10 @@ func (s *LocalCAS) Merge(targetBranch, fromRef, policy string) (*MergeReport, er
 		seenConflict[c.Path] = struct{}{}
 	}
 	dropKeys := make(map[string]struct{})
+	restoreDirs := make(map[string]struct {
+		ent ManifestEntry
+		src string
+	})
 	for _, p := range mergedKeys {
 		cur := p
 		for {
@@ -354,14 +364,24 @@ func (s *LocalCAS) Merge(targetBranch, fromRef, policy string) (*MergeReport, er
 				conflicts = append(conflicts, MergeConflict{Path: cur, Reason: "file/dir"})
 			}
 			if policy == "ours" {
-				if _, inOurs := oursMan.Entries[cur]; inOurs && oursMan.Entries[cur].Type != "D" {
+				if e, inOurs := oursMan.Entries[cur]; inOurs && e.Type != "D" {
 					dropKeys[p] = struct{}{}
+				} else if inOurs && e.Type == "D" {
+					restoreDirs[cur] = struct {
+						ent ManifestEntry
+						src string
+					}{ent: e, src: "ours"}
 				} else {
 					dropKeys[cur] = struct{}{}
 				}
 			} else if policy == "theirs" {
-				if _, inTheirs := theirsMan.Entries[cur]; inTheirs && theirsMan.Entries[cur].Type != "D" {
+				if e, inTheirs := theirsMan.Entries[cur]; inTheirs && e.Type != "D" {
 					dropKeys[p] = struct{}{}
+				} else if inTheirs && e.Type == "D" {
+					restoreDirs[cur] = struct {
+						ent ManifestEntry
+						src string
+					}{ent: e, src: "theirs"}
 				} else {
 					dropKeys[cur] = struct{}{}
 				}
@@ -370,6 +390,13 @@ func (s *LocalCAS) Merge(targetBranch, fromRef, policy string) (*MergeReport, er
 	}
 	for k := range dropKeys {
 		delete(mergedEntries, k)
+		delete(mergedSrc, k)
+	}
+	for k, rd := range restoreDirs {
+		if _, dropped := dropKeys[k]; !dropped {
+			mergedEntries[k] = rd.ent
+			mergedSrc[k] = rd.src
+		}
 	}
 
 	if len(conflicts) > 0 && policy == "fail" {
@@ -382,6 +409,66 @@ func (s *LocalCAS) Merge(targetBranch, fromRef, policy string) (*MergeReport, er
 			Conflicts: conflicts,
 			ElapsedMS: float64(time.Since(t0).Nanoseconds()) / 1e6,
 		}, nil
+	}
+
+	// Repair dangling or cross-side-rebound HardlinkTo anchors so a valid merge
+	// never produces an unrestorable tree or silently rebinds a link to new content.
+	origAnchorFor := func(side, old string) (ManifestEntry, bool) {
+		switch side {
+		case "theirs":
+			e, ok := theirsMan.Entries[old]
+			return e, ok
+		case "ours":
+			e, ok := oursMan.Entries[old]
+			return e, ok
+		default:
+			if e, ok := baseEntries[old]; ok {
+				return e, true
+			}
+			if e, ok := oursMan.Entries[old]; ok {
+				return e, true
+			}
+			e, ok := theirsMan.Entries[old]
+			return e, ok
+		}
+	}
+	type hlKey struct {
+		side string
+		old  string
+	}
+	var repairKeys []string
+	for k, e := range mergedEntries {
+		if e.HardlinkTo == "" {
+			continue
+		}
+		side := mergedSrc[k]
+		anchorEnt, anchorAlive := mergedEntries[e.HardlinkTo]
+		origAnchor, origOk := origAnchorFor(side, e.HardlinkTo)
+		if !anchorAlive || (origOk && !entriesEqual(anchorEnt, origAnchor, true, true)) {
+			repairKeys = append(repairKeys, k)
+		}
+	}
+	sort.Strings(repairKeys)
+	reanchored := make(map[hlKey]string)
+	for _, k := range repairKeys {
+		e := mergedEntries[k]
+		side := mergedSrc[k]
+		old := e.HardlinkTo
+		gk := hlKey{side: side, old: old}
+		if newAnchor, ok := reanchored[gk]; ok {
+			e.HardlinkTo = newAnchor
+			mergedEntries[k] = e
+			continue
+		}
+		if orig, ok := origAnchorFor(side, old); ok {
+			orig.Mode = e.Mode
+			if len(e.Xattrs) > 0 {
+				orig.Xattrs = e.Xattrs
+			}
+			orig.HardlinkTo = ""
+			mergedEntries[k] = orig
+			reanchored[gk] = k
+		}
 	}
 
 	man := CommitManifest{

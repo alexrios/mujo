@@ -248,6 +248,9 @@ func main() {
 			excludePaths, err = overlay.LoadIgnoreFile(*excludeFile)
 			die(err)
 		}
+		if *maxDelta < 0 || *maxDelta > cas.MaxAllowedDeltaChain {
+			die(fmt.Errorf("invalid --max-delta-chain %d (expected 0..%d)", *maxDelta, cas.MaxAllowedDeltaChain))
+		}
 		rep, err := cas.NewLocalCAS(*storeDir).Export(cas.ExportOptions{
 			Store:             *storeDir,
 			Branch:            *branch,
@@ -419,6 +422,9 @@ func main() {
 		}
 		meta, err := readWorkspace(*wsDir)
 		die(err)
+		if meta.Backend == "kernel" {
+			die(fmt.Errorf("kernel workspace must be executed via 'mujo serve --stdio --backend kernel' (op: exec)"))
+		}
 		c := exec.Command(rest[0], rest[1:]...)
 		c.Dir = meta.MergedDir
 		c.Stdin = os.Stdin
