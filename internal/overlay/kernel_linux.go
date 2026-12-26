@@ -30,7 +30,8 @@ func (k *KernelOverlay) Mount() error {
 	}
 	lowers := make([]string, len(k.LowerDirs))
 	for i, p := range k.LowerDirs {
-		lowers[i] = EscapeMountOpt(p)
+		// Kernel overlayfs splits lowerdir on unescaped ':'.
+		lowers[i] = strings.ReplaceAll(EscapeMountOpt(p), ":", `\:`)
 	}
 	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s,userxattr",
 		strings.Join(lowers, ":"),

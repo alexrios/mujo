@@ -1659,11 +1659,30 @@ func (s *LocalCAS) collectCommitChunks(idx *StoreIndex, commit string, live map[
 	return nil
 }
 
+// ValidatePinID ensures pinID is a single safe filename inside <store>/pins/.
+func ValidatePinID(pinID string) error {
+	if pinID == "" || pinID == "." || pinID == ".." {
+		return fmt.Errorf("invalid pin id %q", pinID)
+	}
+	if strings.ContainsAny(pinID, `/\`) {
+		return fmt.Errorf("invalid pin id %q: path separator not allowed", pinID)
+	}
+	for i := range len(pinID) {
+		if pinID[i] < 0x20 || pinID[i] == 0x7f {
+			return fmt.Errorf("invalid pin id %q: control character not allowed", pinID)
+		}
+	}
+	return nil
+}
+
 func (s *LocalCAS) Pin(ref, pinID string) (*PinRecord, error) {
 	return s.PinWithTTL(ref, pinID, 10*time.Minute)
 }
 
 func (s *LocalCAS) PinWithTTL(ref, pinID string, ttl time.Duration) (*PinRecord, error) {
+	if err := ValidatePinID(pinID); err != nil {
+		return nil, err
+	}
 	if ttl <= 0 {
 		ttl = 10 * time.Minute
 	}
@@ -1718,6 +1737,9 @@ func (s *LocalCAS) PinWithTTL(ref, pinID string, ttl time.Duration) (*PinRecord,
 }
 
 func (s *LocalCAS) RenewPin(pinID string, ttl time.Duration) (*PinRecord, error) {
+	if err := ValidatePinID(pinID); err != nil {
+		return nil, err
+	}
 	if ttl <= 0 {
 		ttl = 10 * time.Minute
 	}
@@ -1744,6 +1766,9 @@ func (s *LocalCAS) RenewPin(pinID string, ttl time.Duration) (*PinRecord, error)
 }
 
 func (s *LocalCAS) Unpin(pinID string) error {
+	if err := ValidatePinID(pinID); err != nil {
+		return err
+	}
 	lk, err := s.lock()
 	if err != nil {
 		return err
@@ -1889,10 +1914,11 @@ func (s *LocalCAS) Compact(deadThreshold float64) (*CompactReport, error) {
 		}{pid: pid, sz: totalBytes})
 	}
 
+	var newPID string
 	var repackedWritten uint64
 	if len(newPackEntries) > 0 {
 		sum := blake3.Sum256(newPackBuf)
-		newPID := hex.EncodeToString(sum[:16])
+		newPID = hex.EncodeToString(sum[:16])
 		if err := atomicWrite(filepath.Join(s.Dir, "packs", newPID+".pack"), newPackBuf); err != nil {
 			return nil, err
 		}
@@ -1917,6 +1943,11 @@ func (s *LocalCAS) Compact(deadThreshold float64) (*CompactReport, error) {
 
 	var deletedBytes uint64
 	for _, ob := range obsoletePacks {
+		// Never delete the newly written repacked pack if an obsolete orphan
+		// pack happened to share the exact same content hash.
+		if newPID != "" && ob.pid == newPID {
+			continue
+		}
 		p := filepath.Join(s.Dir, "packs", ob.pid+".pack")
 		if err := os.Remove(p); err == nil {
 			packsDeleted++

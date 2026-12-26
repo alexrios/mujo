@@ -105,4 +105,60 @@ func TestServeKernelLifecycle(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("colon-in-deps-path", func(t *testing.T) {
+		deps := filepath.Join(root, "deps:with:colons")
+		if err := os.MkdirAll(deps, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(deps, "dep.txt"), []byte("colon-dep-ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(bin, "serve", "--stdio", "--backend", "kernel")
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = stdin.Close()
+			if err := cmd.Wait(); err != nil {
+				t.Errorf("serve exited with error: %v", err)
+			}
+		}()
+		enc := json.NewEncoder(stdin)
+		scanner := bufio.NewScanner(stdout)
+		rpc := func(req request) map[string]any {
+			t.Helper()
+			if err := enc.Encode(req); err != nil {
+				t.Fatal(err)
+			}
+			if !scanner.Scan() {
+				t.Fatalf("EOF waiting for reply to %+v", req)
+			}
+			var reply map[string]any
+			if err := json.Unmarshal(scanner.Bytes(), &reply); err != nil {
+				t.Fatal(err)
+			}
+			return reply
+		}
+		ws := filepath.Join(root, "agent-colon")
+		if r := rpc(request{ID: json.RawMessage(`1`), Op: "fork", Store: store, Branch: "b-colon", WS: ws, From: "main", Deps: deps}); r["error"] != nil {
+			t.Fatalf("fork with colon deps failed: %v", r)
+		}
+		r := rpc(request{ID: json.RawMessage(`2`), Op: "exec", WS: ws, Cmd: []string{"cat", "dep.txt"}})
+		if r["error"] != nil || r["exit_code"] != float64(0) || r["stdout"] != "colon-dep-ok" {
+			t.Fatalf("exec reading colon dep failed: %v", r)
+		}
+		if r := rpc(request{ID: json.RawMessage(`3`), Op: "discard", WS: ws}); r["error"] != nil {
+			t.Fatalf("discard failed: %v", r)
+		}
+	})
 }

@@ -75,6 +75,11 @@ func ValidateBranch(branch string) error {
 	if !filepath.IsLocal(branch) || filepath.Clean(branch) != branch || branch == "." || strings.HasPrefix(branch, LazyRefPrefix) || strings.HasPrefix(filepath.Base(branch), ".tmp.") {
 		return fmt.Errorf("invalid branch %q", branch)
 	}
+	for i := range len(branch) {
+		if branch[i] < 0x20 || branch[i] == 0x7f {
+			return fmt.Errorf("invalid branch %q: control character not allowed", branch)
+		}
+	}
 	return nil
 }
 

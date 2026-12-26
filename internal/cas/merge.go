@@ -39,51 +39,124 @@ func manifestParents(m *CommitManifest) []string {
 	return nil
 }
 
-// FindLCA finds the lowest common ancestor of commitA and commitB in the commit DAG.
+// FindLCA finds a maximal (lowest) common ancestor of commitA and commitB in the commit DAG.
+// Unlike single-sided BFS from commitB, it filters out common ancestors that are
+// themselves ancestors of another common ancestor, and breaks criss-cross ties deterministically.
 func (s *LocalCAS) FindLCA(commitA, commitB string) (string, error) {
 	if commitA == commitB {
 		return commitA, nil
 	}
-	ancA := make(map[string]int)
-	qA := []string{commitA}
-	ancA[commitA] = 0
-	for len(qA) > 0 {
-		cur := qA[0]
-		qA = qA[1:]
-		m, err := s.loadManifest(cur)
-		if err != nil {
-			return "", err
+	parentsOf := make(map[string][]string)
+	loadParents := func(commit string) ([]string, error) {
+		if ps, ok := parentsOf[commit]; ok {
+			return ps, nil
 		}
-		d := ancA[cur]
-		for _, p := range manifestParents(m) {
-			if _, seen := ancA[p]; !seen {
-				ancA[p] = d + 1
-				qA = append(qA, p)
+		m, err := s.loadManifest(commit)
+		if err != nil {
+			return nil, err
+		}
+		ps := manifestParents(m)
+		parentsOf[commit] = ps
+		return ps, nil
+	}
+	ancestors := func(start string) (map[string]int, error) {
+		dist := map[string]int{start: 0}
+		q := []string{start}
+		for len(q) > 0 {
+			cur := q[0]
+			q = q[1:]
+			ps, err := loadParents(cur)
+			if err != nil {
+				return nil, err
+			}
+			d := dist[cur]
+			for _, p := range ps {
+				if _, seen := dist[p]; !seen {
+					dist[p] = d + 1
+					q = append(q, p)
+				}
+			}
+		}
+		return dist, nil
+	}
+
+	ancA, err := ancestors(commitA)
+	if err != nil {
+		return "", err
+	}
+	ancB, err := ancestors(commitB)
+	if err != nil {
+		return "", err
+	}
+
+	common := make(map[string]struct{})
+	for c := range ancA {
+		if _, ok := ancB[c]; ok {
+			common[c] = struct{}{}
+		}
+	}
+	if len(common) == 0 {
+		return "", nil
+	}
+	if len(common) == 1 {
+		for c := range common {
+			return c, nil
+		}
+	}
+
+	// Mark any common ancestor strictly reachable from another common ancestor.
+	dominated := make(map[string]struct{})
+	for c := range common {
+		if _, ok := dominated[c]; ok {
+			continue
+		}
+		visited := map[string]struct{}{}
+		var stack []string
+		for _, p := range parentsOf[c] {
+			stack = append(stack, p)
+		}
+		for len(stack) > 0 {
+			cur := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if _, seen := visited[cur]; seen {
+				continue
+			}
+			visited[cur] = struct{}{}
+			if _, isCommon := common[cur]; isCommon {
+				dominated[cur] = struct{}{}
+			}
+			for _, p := range parentsOf[cur] {
+				stack = append(stack, p)
 			}
 		}
 	}
 
-	visitedB := make(map[string]bool)
-	qB := []string{commitB}
-	visitedB[commitB] = true
-	for len(qB) > 0 {
-		cur := qB[0]
-		qB = qB[1:]
-		if _, ok := ancA[cur]; ok {
-			return cur, nil
+	best := ""
+	bestDist := 0
+	for c := range common {
+		if _, skip := dominated[c]; skip {
+			continue
 		}
-		m, err := s.loadManifest(cur)
-		if err != nil {
-			return "", err
-		}
-		for _, p := range manifestParents(m) {
-			if !visitedB[p] {
-				visitedB[p] = true
-				qB = append(qB, p)
-			}
+		d := ancA[c] + ancB[c]
+		if best == "" || d < bestDist || (d == bestDist && c < best) {
+			best = c
+			bestDist = d
 		}
 	}
-	return "", nil
+	return best, nil
+}
+
+func normalizeEntry(e ManifestEntry) ManifestEntry {
+	if len(e.Chunks) == 0 {
+		e.Chunks = nil
+	}
+	if len(e.Extents) == 0 {
+		e.Extents = nil
+	}
+	if len(e.Xattrs) == 0 {
+		e.Xattrs = nil
+	}
+	return e
 }
 
 func entriesEqual(a, b ManifestEntry, aOk, bOk bool) bool {
@@ -93,7 +166,7 @@ func entriesEqual(a, b ManifestEntry, aOk, bOk bool) bool {
 	if !aOk {
 		return true
 	}
-	return reflect.DeepEqual(a, b)
+	return reflect.DeepEqual(normalizeEntry(a), normalizeEntry(b))
 }
 
 // Merge performs a deterministic 3-way tree auto-merge of fromRef into targetBranch.
@@ -251,6 +324,52 @@ func (s *LocalCAS) Merge(targetBranch, fromRef, policy string) (*MergeReport, er
 				mergedEntries[p] = tEnt
 			}
 		}
+	}
+
+	// Detect POSIX file/symlink vs. directory ancestor collisions across sides.
+	mergedKeys := make([]string, 0, len(mergedEntries))
+	for k := range mergedEntries {
+		mergedKeys = append(mergedKeys, k)
+	}
+	sort.Strings(mergedKeys)
+	seenConflict := make(map[string]struct{}, len(conflicts))
+	for _, c := range conflicts {
+		seenConflict[c.Path] = struct{}{}
+	}
+	dropKeys := make(map[string]struct{})
+	for _, p := range mergedKeys {
+		cur := p
+		for {
+			idx := strings.LastIndexByte(cur, '/')
+			if idx < 0 {
+				break
+			}
+			cur = cur[:idx]
+			anc, exists := mergedEntries[cur]
+			if !exists || anc.Type == "D" {
+				continue
+			}
+			if _, already := seenConflict[cur]; !already {
+				seenConflict[cur] = struct{}{}
+				conflicts = append(conflicts, MergeConflict{Path: cur, Reason: "file/dir"})
+			}
+			if policy == "ours" {
+				if _, inOurs := oursMan.Entries[cur]; inOurs && oursMan.Entries[cur].Type != "D" {
+					dropKeys[p] = struct{}{}
+				} else {
+					dropKeys[cur] = struct{}{}
+				}
+			} else if policy == "theirs" {
+				if _, inTheirs := theirsMan.Entries[cur]; inTheirs && theirsMan.Entries[cur].Type != "D" {
+					dropKeys[p] = struct{}{}
+				} else {
+					dropKeys[cur] = struct{}{}
+				}
+			}
+		}
+	}
+	for k := range dropKeys {
+		delete(mergedEntries, k)
 	}
 
 	if len(conflicts) > 0 && policy == "fail" {
